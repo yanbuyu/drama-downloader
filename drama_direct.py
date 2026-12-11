@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import json
 import os
+import sys
 import random
 import secrets
 import string
@@ -68,6 +69,30 @@ SEARCH_SUFFIX=('&tab_name=store&pad_column_cover=0&is_first_enter_search=false&i
 
 class DirectError(RuntimeError):
     pass
+
+
+def _diagnostic_json(response, stage):
+    """只报告关键 HTTP 响应特征；不输出冗长的 JSON 异常堆栈。"""
+    try:
+        return response.json()
+    except ValueError:
+        body = response.content
+        content_type = response.headers.get('Content-Type', 'unknown')
+        prefix = body.lstrip()[:32].lower()
+        if not body.strip():
+            kind = '空响应'
+        elif 'html' in content_type.lower() or prefix.startswith((b'<html', b'<!doctype')):
+            kind = 'HTML网页'
+        elif prefix.startswith(b'<?xml'):
+            kind = 'XML响应'
+        elif body.startswith(b'\x1f\x8b'):
+            kind = 'GZIP二进制'
+        else:
+            kind = '无效JSON或其他响应格式'
+        detail = (f'JSON诊断[{stage}]: HTTP={response.status_code}, '
+                  f'Content-Type={content_type}, Length={len(body)}, Type={kind}')
+        print(f'[drama-direct] {detail}', file=sys.stderr, flush=True)
+        raise ValueError(detail) from None
 
 
 def tt_encrypt(data:bytes, randomness:bytes|None=None)->bytes:
@@ -148,7 +173,7 @@ def register_phoenix_device(*, mock_origin=None, timeout=20)->dict:
     try:
         response=requests.post(url,data=body,headers=headers,timeout=timeout)
         response.raise_for_status()
-        result=response.json()
+        result=_diagnostic_json(response, "红果设备注册")
         if not isinstance(result,dict):
             raise ValueError('register response is not an object')
     except (requests.RequestException,ValueError) as exc:
@@ -204,7 +229,7 @@ def register_device(*, mock_origin: str|None=None, timeout=20, app_id='1967')->d
         response=requests.post(url,data=encoded,headers={'Content-Type':'application/octet-stream;tt-data=a',
               'Accept-Encoding':'gzip','User-Agent':ua},timeout=timeout)
         response.raise_for_status()
-        j=response.json()
+        j=_diagnostic_json(response, "设备注册")
     except (requests.RequestException,ValueError) as e:
         raise DirectError(f'设备注册失败: {e}') from e
     device_id=str(j.get('device_id_str') or j.get('device_id') or '')
@@ -572,7 +597,7 @@ class DirectClient:
                     last=DirectError(f'上游 HTTP {r.status_code} 拒绝设备，已尝试池内替换或注册')
                     continue
                 r.raise_for_status()
-                j=r.json()
+                j=_diagnostic_json(r, "通用API请求")
                 if not isinstance(j,dict):raise DirectError('接口返回非JSON对象')
                 if str(j.get('code')) in ('401','403'):
                     self.pool.replace_rejected(dev['device_id'],app_id=app_id)
@@ -853,7 +878,85 @@ class DirectClient:
                   headers={'User-Agent':VIDEO_DETAIL_UA,'Accept':'application/json; charset=utf-8,application/x-protobuf',
                   'Content-Type':'application/json','x-xs-from-web':'0','sdk-version':'2'})
 
+    def _source_upstream_v5(self, video_id, *, include_bytevc2=False):
+        """2026-12 实测协议路径；用同一正式注册的设备ID，不修改设备池。"""
+        routes=(
+            ('player_v1_device',
+             'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1',
+             'POST',1,'player'),
+            ('preload_device',
+             'https://reading.snssdk.com/novel/player/multi_video_model/preload/v1',
+             'POST',4,'preload'),
+            ('preload_backup',
+             'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/preload/v1',
+             'POST',4,'preload'),
+            ('video_tab_device',
+             'https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1/',
+             'GET',1,'tab'),
+            ('video_tab_alt',
+             'https://api5-normal-hl.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1/',
+             'GET',1,'tab'),
+        )
+        failures=[]
+        device=self.pool.get(app_id='8662')
+        for route,base,method,level,scene in routes:
+            try:
+                if method=='POST':
+                    payload={'biz_param':{'detail_page_version':0,'device_level':level,
+                        'disable_digg_stat':False,'disable_video_relate_book':False,
+                        'need_all_video_definition':True,'need_mp4_align':False,
+                        'use_os_player':False,'use_server_dns':False,'video_platform':1024},
+                        'mixed_video_id_map':{'1004':[str(video_id)]},'dr_scene':scene}
+                    body=gzip.compress(json_body(payload))
+                    extra=None
+                else:
+                    body=b''
+                    extra={'video_id':str(video_id),'video_id_type':'0','device_level':str(level),
+                           'need_all_video_definition':'1','need_mp4_align':'0',
+                           'use_os_player':'0','video_platform':'1024','source':'0',
+                           'from_video_id':''}
+                url,headers=sign_v5(base,body,device,profile='device_74532',extra_query=extra)
+                headers['Connection']='close'
+                if method=='GET':
+                    headers.pop('Content-Type',None)
+                    headers.pop('Content-Encoding',None)
+                    headers.pop('x-ss-stub',None)
+                    response=requests.get(self._url(url),headers=headers,timeout=self.timeout)
+                else:
+                    response=requests.post(self._url(url),headers=headers,data=body,timeout=self.timeout)
+                if response.status_code in (401,403):
+                    raise DirectError(f'上游HTTP {response.status_code}，设备未获授权')
+                response.raise_for_status()
+                if not response.content:
+                    raise DirectError('HTTP 200 但响应体为0字节')
+                data=_diagnostic_json(response,'V5 '+route) if '_diagnostic_json' in globals() else response.json()
+                if not isinstance(data,dict):raise DirectError('非JSON对象')
+                if data.get('success') is False or data.get('code') not in (None,0,'0',200,'200'):
+                    raise DirectError(f"业务响应 code={data.get('code')}, message={str(data.get('message') or data.get('error') or '')[:140]}")
+                def fetch_fallback(fallback_url):
+                    response=requests.get(self._url(fallback_url),headers={'User-Agent':
+                        'com.xs.fm/632 (Linux; U; Android 15; zh_CN; 23049RAD8C; Build/AQ3A.250226.002)'},
+                        timeout=self.timeout)
+                    response.raise_for_status()
+                    return response.json()
+                parsed=parse_v5_sources(data,str(video_id),include_bytevc2=include_bytevc2,
+                                        fetch_fallback=fetch_fallback)
+                if not parsed.get('variants'):
+                    raise DirectError('无兼容的视频档位')
+                self.pool.mark_verified(device['device_id'])
+                print(f'[drama-direct] V5 取流成功: {route}, 视频={video_id}',file=sys.stderr,flush=True)
+                return parsed
+            except (requests.RequestException, ValueError, DirectError) as exc:
+                reason=f'{route}: {type(exc).__name__}: {exc}'
+                failures.append(reason)
+                print('[drama-direct] '+reason,file=sys.stderr,flush=True)
+                if '未获授权' in str(exc):
+                    break
+        raise DirectError('视频取流失败: '+'; '.join(failures))
+
     def source(self,video_id,*,include_bytevc2=False):
+        if not self.mock_origin:
+            return self._source_upstream_v5(video_id,include_bytevc2=include_bytevc2)
         payload={'biz_param':{'detail_page_version':0,'device_level':1,
             'disable_digg_stat':False,'disable_video_relate_book':False,
             'need_all_video_definition':True,'need_mp4_align':False,'use_os_player':False,
@@ -879,7 +982,7 @@ class DirectClient:
                     self.pool.replace_rejected(dev['device_id'],app_id='8662')
                     raise DirectError('V5设备鉴权失败，已尝试替换或注册')
                 response.raise_for_status()
-                data=response.json()
+                data=_diagnostic_json(response, "V5视频取流")
                 if not isinstance(data,dict):raise DirectError('V5没有返回JSON对象')
                 if str(data.get('code')) in ('401','403'):
                     self.pool.replace_rejected(dev['device_id'],app_id='8662')
@@ -893,7 +996,7 @@ class DirectClient:
                          'com.xs.fm/632 (Linux; U; Android 15; zh_CN; 23049RAD8C; Build/AQ3A.250226.002)'},
                          timeout=self.timeout)
                     response.raise_for_status()
-                    result=response.json()
+                    result=_diagnostic_json(response, "V5 fallback_api")
                     if not isinstance(result,dict):raise DirectError('fallback 非JSON')
                     return result
                 result=parse_v5_sources(data,str(video_id),include_bytevc2=include_bytevc2,
@@ -903,5 +1006,7 @@ class DirectClient:
                 return result
             except (requests.RequestException,ValueError,DirectError) as exc:
                 last=exc
+                print(f'[drama-direct] 视频取流 id={video_id}, attempt={i+1}/2, '
+                      f'{type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
                 if i==0:time.sleep(.5)
         raise DirectError(f'视频取流失败: {last}')

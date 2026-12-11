@@ -8,6 +8,7 @@ import base64
 import hashlib
 import secrets
 import struct
+import threading
 import time
 from urllib.parse import quote
 
@@ -231,7 +232,96 @@ class AesV5:
         return bytes([bits[31]])+bytes(out)
 
 
-def medusa(query_hash,body_md5,ts,identity,now_ms,nonce,entropy):
+
+# 2026-12 上游真实设备 V5 档案（独立于已注册设备池中的旧版本元数据）。
+_CURRENT_V5_VERSION = '74532'
+_CURRENT_V5_NAME = '7.4.5.32'
+_CURRENT_V5_CHANNEL = 'update_64'
+_CURRENT_V5_DEVICE_TYPE = '25053RT47C'
+_CURRENT_V5_OS = '16'
+_CURRENT_V5_BRAND = 'Redmi'
+_CURRENT_V5_UA = (
+    'com.phoenix.read/74532 (Linux; U; Android 16; zh_CN; 25053RT47C; '
+    'Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 '
+    'QuicVersion:21ac1950 2025-11-18)'
+)
+_CURRENT_V5_ENV = (
+    '{"cmr":16777216,"cmr2":16777216,"un_h":2398682137,"vpn":0,'
+    '"sts":27,"kd":0,"fkd":1963693275,"pd":1442983616,'
+    '"lp":"2|520830913092|521433182354|2078052786776|1081701896",'
+    '"fl":"0|0|2523408538|2586339478|997724116|0|0|0|0|606600138",'
+    '"dyn":"","do":0,"tk":true}'
+)
+_DEVICE_LOCK = threading.Lock()
+_DEVICE_COUNTER = 20 + secrets.randbelow(100)
+_DEVICE_INSTALL_ANCHOR = 1795440816000
+
+
+def _proto_float(tag, number):
+    return vint((tag << 3) | 5) + struct.pack('<f', float(number))
+
+
+def _empty_field(tag):
+    return vint((tag << 3) | 2) + b'\x00'
+
+
+def _pick(h, index, bound):
+    return int.from_bytes(h[index*4:index*4+4], 'little') % bound
+
+
+def _f32(number):
+    return struct.unpack('<f', struct.pack('<f', float(number)))[0]
+
+
+def _medusa_device_message(qhash, body_md5, ts, identity, process_started, entropy, flags):
+    """移植上游真实设备 Medusa 的内层 Protobuf 布局；不生成虚假的设备ID。"""
+    global _DEVICE_COUNTER
+    did = identity['device_id']
+    digest = hashlib.sha256(b'medusa-device\x00' + did.encode()).digest()
+    storage = _f32([106.83,108.57,229.36,233.91,487.62][_pick(digest,0,5)]
+                   + _pick(digest,1,400)/1000.0)
+    storage_free = _f32(storage * _f32(.25 + _pick(digest,5,500)/1000.0))
+    memory = _f32([5.37,7.42,11.18,15.07][_pick(digest,2,4)]
+                  + _pick(digest,3,90)/1000.0)
+    memory_free = _f32(.35 + _pick(digest,6,900)/1000.0)
+    anchor = max(_DEVICE_INSTALL_ANCHOR, process_started)
+    install_ms = anchor - 86400000 - _pick(digest,4,20*86400)*1000
+    uptime = max(1, ts - process_started//1000)
+    now_ms = ts*1000 + entropy['message'] % 1000
+    absent = -888888
+    block = proto(
+        p_i(1,1),p_s(3,'8662'),p_s(4,did),p_s(5,'!notset!'),p_s(6,'!noperm!'),
+        p_i(7,absent),p_i(8,absent),p_i(9,2),p_i(10,absent),
+        p_s(11,'!notset!'),p_s(12,'Asia/Shanghai,8'),p_s(13,'zh_CN'),p_i(14,8))
+    block += b''.join((_proto_float(16,storage),_proto_float(17,storage_free),
+                       _proto_float(18,memory),_proto_float(19,memory_free),
+                       _proto_float(20,_f32(storage*2)),
+                       _proto_float(21,_f32(storage_free*2))))
+    block += proto(
+        p_s(22,identity['os_version']),p_i(23,60),p_i(24,10),
+        p_i(25,install_ms),p_i(26,process_started+540),p_i(27,install_ms),
+        p_i(28,now_ms),p_i(29,1),p_s(30,identity['device_type']),
+        p_s(31,identity['device_brand']),p_s(32,'!notset!'),
+        p_s(33,'!notset!'),p_s(34,'!notset!'),p_s(35,identity['device_brand']),
+        p_s(36,'!notset!'),p_i(38,3),p_i(40,process_started))
+    env = proto(p_i(1,uptime),p_s(6,'v04.10.03.04-bugfix'),p_i(7,4321),
+                p_s(8,identity['channel']),p_b(12,block))
+    env += _empty_field(13)
+    env += proto(p_s(14,identity['version_name']),p_i(15,1234),
+                 p_i(18,ts+766353820),p_i(19,ts+16),p_i(20,ts-1072050540))
+    with _DEVICE_LOCK:
+        _DEVICE_COUNTER += 1
+        count = _DEVICE_COUNTER
+    counters = proto(p_i(1,count),p_i(2,5),p_i(3,694367),p_i(5,694367))
+    return proto(p_b(1,MAGIC),p_i(2,5),p_i(3,entropy['message']),
+                 p_s(4,APP_ID),p_s(5,did),p_s(6,str(LICENSE)),
+                 p_s(7,identity['version_name']),p_s(8,'v04.10.03-ml-android'),
+                 p_i(9,0x040a0300),p_b(10,flags),p_i(12,ts),
+                 p_b(13,hash_f13_v5(qhash,body_md5,ts)),p_b(14,qhash[:6]),
+                 p_b(15,counters),p_i(17,ts),p_s(20,'none'),p_i(21,369),
+                 p_b(23,env),p_s(24,_CURRENT_V5_ENV))
+
+def medusa(query_hash,body_md5,ts,identity,now_ms,nonce,entropy,*,profile=None):
     device=proto(p_i(1,1),p_i(2,2),p_s(3,APP_ID),p_s(4,identity['device_id']),
                  p_s(5,nonce),p_s(6,'!noperm!'),p_s(12,'Asia/Shanghai,8'),p_s(13,'zh_CN'),
                  p_s(22,OS_VERSION),p_i(25,now_ms),p_s(30,DEVICE_TYPE),p_s(31,'HONOR'),
@@ -246,6 +336,8 @@ def medusa(query_hash,body_md5,ts,identity,now_ms,nonce,entropy):
                   p_b(15,proto(p_i(1,1),p_i(2,1),p_i(3,1),p_i(5,1))),
                   p_i(17,ts),p_s(20,'none'),p_i(21,377),p_b(23,env),
                   p_s(24,'{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}'))
+    if profile=='device_74532':
+        message=_medusa_device_message(query_hash,body_md5,ts,identity,now_ms,entropy,flags)
     seedhash=sm3(SIGN_KEY+le32(entropy['medusa_nonce'])+SIGN_KEY)
     high=(entropy['medusa_nonce']>>16)&255
     seedword=(((high<<11)|(entropy['medusa_nonce']>>24))^(high>>5)^high)&MASK32
@@ -264,8 +356,9 @@ def medusa(query_hash,body_md5,ts,identity,now_ms,nonce,entropy):
     return base64.b64encode(bytes(prefix)+bytes([entropy['medusa_nonce']&255,(entropy['medusa_nonce']>>8)&255,0,1])+encrypted).decode()
 
 
-def sign_v5(base,compressed_body,device,*,now_ms=None,entropy=None):
-    """返回 (url, headers)，待发送 body 必须就是 compressed_body 原字节。"""
+def sign_v5(base,compressed_body,device,*,now_ms=None,entropy=None,profile=None,extra_query=None):
+    if profile not in ('device_74532', None):
+        raise ValueError(f'unknown V5 profile: {profile}')
     now_ms = int(time.time()*1000) if now_ms is None else int(now_ms)
     ts=now_ms//1000
     if not 0<=ts<=MASK32: raise ValueError('timestamp out of u32 range')
@@ -273,26 +366,50 @@ def sign_v5(base,compressed_body,device,*,now_ms=None,entropy=None):
     identity={'device_id':str(device.get('device_id','')),'install_id':str(device.get('install_id','')),'cdid':cdid}
     if not all(identity.values()): raise ValueError('V5 device identity incomplete')
     bodyhash=hashlib.md5(compressed_body).digest()
-    version_code=str(device.get('registered_version_code') or VERSION_CODE)
-    version_name=str(device.get('version_name') or VERSION_NAME)
-    channel=str(device.get('channel') or CHANNEL)
-    device_type=str(device.get('device_type') or DEVICE_TYPE)
-    os_version=str(device.get('os_version') or OS_VERSION)
-    user_agent=str(device.get('user_agent') or USER_AGENT)
+    if profile is None:
+        version_code=str(device.get('registered_version_code') or VERSION_CODE)
+        version_name=str(device.get('version_name') or VERSION_NAME)
+        channel=str(device.get('channel') or CHANNEL)
+        device_type=str(device.get('device_type') or DEVICE_TYPE)
+        os_version=str(device.get('os_version') or OS_VERSION)
+        user_agent=str(device.get('user_agent') or USER_AGENT)
+    else:
+        # 用上游当前播放版本签请求；原始注册记录完全保留不动。
+        version_code=_CURRENT_V5_VERSION
+        version_name=_CURRENT_V5_NAME
+        channel=_CURRENT_V5_CHANNEL
+        device_type=_CURRENT_V5_DEVICE_TYPE
+        os_version=_CURRENT_V5_OS
+        user_agent=_CURRENT_V5_UA
+        identity.update(version_name=version_name,channel=channel,device_type=device_type,
+                        device_brand=_CURRENT_V5_BRAND,os_version=os_version)
     for offset in range(1024):
         ticket=now_ms+offset
-        values=(('aid',APP_ID),('app_name','novelread'),('version_code',version_code),
-                ('version_name',version_name),('channel',channel),('device_platform','android'),
-                ('device_type',device_type),('os_version',os_version),('update_version_code',version_code),
-                ('iid',identity['install_id']),('cdid',identity['cdid']),('device_id',identity['device_id']))
+        if profile is None:
+            values=(('aid',APP_ID),('app_name','novelread'),('version_code',version_code),
+                    ('version_name',version_name),('channel',channel),('device_platform','android'),
+                    ('device_type',device_type),('os_version',os_version),('update_version_code',version_code),
+                    ('iid',identity['install_id']),('cdid',identity['cdid']),('device_id',identity['device_id']))
+        else:
+            values=(('aid',APP_ID),('app_name','novelread'),('version_code',version_code),
+                    ('version_name',version_name),('update_version_code',version_code),
+                    ('manifest_version_code',version_code),('os','android'),('ssmix','a'),
+                    ('channel',channel),('device_platform','android'),('device_type',device_type),
+                    ('device_brand',_CURRENT_V5_BRAND),('os_version',os_version),('os_api','36'),
+                    ('ac','wifi'),('language','zh'),('host_abi','arm64-v8a'),
+                    ('iid',identity['install_id']),('cdid',identity['cdid']),('device_id',identity['device_id']))
+            values += tuple((str(k),str(v)) for k,v in (extra_query or {}).items())
         query='&'.join(f'{quote(k,safe="-_.*~")}={quote(v,safe="-_.*~")}' for k,v in values)+f'&_rticket={ticket}'
         queryhash=sm3(query.encode())
         if branch_iv(queryhash,bodyhash,ts)&15!=12: continue
         entropy = entropy or {k:secrets.randbits(32) for k in ('helios','medusa_nonce','packed','message')}
-        meds=medusa(queryhash,bodyhash,ts,identity,_PROCESS_STARTED,_PROCESS_NONCE,entropy)
+        meds=medusa(queryhash,bodyhash,ts,identity,_PROCESS_STARTED,_PROCESS_NONCE,entropy,
+                    profile=profile)
         headers={'x-khronos':str(ts),'x-helios':ladon(ts,LICENSE,int(APP_ID),le32(entropy['helios'])),
-                 'x-medusa':meds,'User-Agent':user_agent,'Accept':'application/json',
+                 'x-medusa':meds,'User-Agent':user_agent,
+                 'Accept':('application/json; charset=utf-8,application/x-protobuf' if profile=='device_74532' else 'application/json'),
                  'Content-Type':'application/json; charset=utf-8','Content-Encoding':'gzip',
                  'x-ss-stub':bodyhash.hex().upper()}
+        if profile=='device_74532': headers['x-xs-from-web']='0'
         return base+'?'+query,headers
     raise ValueError('No branch-12 v5 ticket')
