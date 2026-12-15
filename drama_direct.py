@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import gzip
 import hashlib
@@ -13,51 +14,127 @@ import json
 import os
 import sys
 import random
+import re
 import secrets
 import string
+import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, quote_plus, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
+from urllib3.util import Timeout as _HTTPTimeout
 from drama_sign import aes_cbc_enc, aes_cbc_dec, pad16, sign_headers
 from drama_v5 import sign_v5
+from drama_search import HongguoSearchClient, SearchError
+from drama_profiles import (DETAIL_APP, DETAIL_COMPAT, DIRECTORY_APP, PLAYBACK_V5,
+                            guest_cookie_header, registered_cookie_fields)
 
 TT_FIXED=base64.b64decode('TdTC5rgxYgkOUrPHpnM7pByyRiuCmrWKGWs521cXdST0m69/COjWjSanLjfBqVovHwWlGJKu8pSXMrYqOKrdWA==')
 SPADE_CONSTANTS=bytes([77,212,194,230,184,49,98,9,14,82,179,199,166,115,59,164,28,178,70,43,130,154,181,138,25,107,57,219,87,23,117,36,244,155,175,127,8,232,214,141,38,167,46,55,193,169,90,47,31,5,165,24,146,174,242,148,151,50,182,42,56,170,221,88])
 DEFAULT_UA='com.dragon.read/66732 (Linux; U; Android 10; zh_CN; Pixel 4 XL; Build/QD1A.190821.007;tt-ok/3.12.13.4-tiktok)'
 DRAGON_UA='com.dragon.read/65132 (Linux; U; Android 10; zh_CN; MI 12; Build/MMB29M; Cronet/TTNetVersion:9ac8d95c 2024-11-25 QuicVersion:3f326df4 2024-11-14)'
-VERSION='65132'
-VIDEO_DETAIL_UA='com.phoenix.read/73932 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)'
-VIDEO_DETAIL_URL=('https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/?iid={install_id}'
-    '&device_id={device_id}&ac=wifi&channel=xiaomi_8662_64&aid=8662&app_name=novelread&version_code=73932'
-    '&version_name=7.3.9.32&device_platform=android&os=android&ssmix=a&device_type=23127PN0CC'
-    '&device_brand=Xiaomi&language=zh&os_api=34&os_version=14&manifest_version_code=73932'
-    '&resolution=1200*2670&dpi=460&update_version_code=73932&host_abi=arm64-v8a&dragon_device_type=phone'
-    '&pv_player=73932&compliance_status=0&need_personal_recommend=1&player_so_load=1&is_android_pad_screen=0')
+VERSION = DIRECTORY_APP.version_code
+VIDEO_DETAIL_UA = DETAIL_APP.user_agent
+VIDEO_DETAIL_URL = (
+    'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/?iid={install_id}'
+    '&device_id={device_id}'
+    '&ac=wifi'
+    f'&channel={DETAIL_APP.channel}'
+    f'&aid={DETAIL_APP.app_id}'
+    '&app_name=novelread'
+    f'&version_code={DETAIL_APP.version_code}'
+    f'&version_name={DETAIL_APP.version_name}'
+    '&device_platform=android'
+    '&os=android'
+    '&ssmix=a'
+    f'&device_type={DETAIL_APP.device_type}'
+    f'&device_brand={DETAIL_APP.device_brand}'
+    '&language=zh'
+    f'&os_api={DETAIL_APP.os_api}'
+    f'&os_version={DETAIL_APP.os_version}'
+    f'&manifest_version_code={DETAIL_APP.version_code}'
+    '&resolution=1200*2670'
+    '&dpi=460'
+    f'&update_version_code={DETAIL_APP.version_code}'
+    '&host_abi=arm64-v8a'
+    '&dragon_device_type=phone'
+    f'&pv_player={DETAIL_APP.version_code}'
+    '&compliance_status=0'
+    '&need_personal_recommend=1'
+    '&player_so_load=1'
+    '&is_android_pad_screen=0'
+)
 # Exact detail identity/body copied from ch6vip/novel-sound rust/src/endpoints/base.rs
 # Used only when the current working client detail configuration has no episodes.
-UPSTREAM_DETAIL_URL=(
+UPSTREAM_DETAIL_URL = (
     'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/?iid={install_id}'
-    '&device_id={device_id}&ac=wifi&channel=update_64&aid=8662&app_name=novelread'
-    '&version_code=71332&version_name=7.1.3.32&device_platform=android&os=android&ssmix=a'
-    '&device_type=25053RT47C&device_brand=Redmi&language=zh&os_api=36&os_version=16'
-    '&manifest_version_code=71332&resolution=1280*2772&dpi=520&update_version_code=71332'
-    '&host_abi=arm64-v8a&dragon_device_type=phone&pv_player=71332&compliance_status=0'
-    '&need_personal_recommend=1&player_so_load=1&is_android_pad_screen=0')
-UPSTREAM_DETAIL_UA=(
-    'com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C;'
-    ' Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23'
-    ' QuicVersion:c67e9834 2025-09-08)')
-DIRECTORY_SUFFIX=('&book_info_md5=&need_version=true&device_id={device_id}&ac=wifi&channel=xiaomi_1967_64'
-    '&aid=1967&app_name=novelapp&version_code=65132&version_name=6.5.1.32&device_platform=android'
-    '&os=android&ssmix=a&device_type=FRD-AL10&device_brand=honor&language=zh&os_api=28'
-    '&os_version=9&manifest_version_code=65132&resolution=1080*1920&dpi=480&update_version_code=65132'
-    '&pv_player=65132&=&need_personal_recommend=1&player_so_load=1&is_android_pad_screen=0'
-    '&host_abi=arm64-v8a&dragon_device_type=phone&rom_version=FRD-AL10+8.0.0.556%28C00%29&compliance_status=0')
+    '&device_id={device_id}'
+    '&ac=wifi'
+    f'&channel={DETAIL_COMPAT.channel}'
+    f'&aid={DETAIL_COMPAT.app_id}'
+    '&app_name=novelread'
+    f'&version_code={DETAIL_COMPAT.version_code}'
+    f'&version_name={DETAIL_COMPAT.version_name}'
+    '&device_platform=android'
+    '&os=android'
+    '&ssmix=a'
+    f'&device_type={DETAIL_COMPAT.device_type}'
+    f'&device_brand={DETAIL_COMPAT.device_brand}'
+    '&language=zh'
+    f'&os_api={DETAIL_COMPAT.os_api}'
+    f'&os_version={DETAIL_COMPAT.os_version}'
+    f'&manifest_version_code={DETAIL_COMPAT.version_code}'
+    '&resolution=1280*2772'
+    '&dpi=520'
+    f'&update_version_code={DETAIL_COMPAT.version_code}'
+    '&host_abi=arm64-v8a'
+    '&dragon_device_type=phone'
+    f'&pv_player={DETAIL_COMPAT.version_code}'
+    '&compliance_status=0'
+    '&need_personal_recommend=1'
+    '&player_so_load=1'
+    '&is_android_pad_screen=0'
+)
+UPSTREAM_DETAIL_UA = DETAIL_COMPAT.user_agent
+DIRECTORY_SUFFIX = (
+    ''
+    '&book_info_md5='
+    '&need_version=true'
+    '&device_id={device_id}'
+    '&ac=wifi'
+    f'&channel={DIRECTORY_APP.channel}'
+    f'&aid={DIRECTORY_APP.app_id}'
+    '&app_name=novelapp'
+    f'&version_code={DIRECTORY_APP.version_code}'
+    f'&version_name={DIRECTORY_APP.version_name}'
+    '&device_platform=android'
+    '&os=android'
+    '&ssmix=a'
+    f'&device_type={DIRECTORY_APP.device_type}'
+    f'&device_brand={DIRECTORY_APP.device_brand}'
+    '&language=zh'
+    f'&os_api={DIRECTORY_APP.os_api}'
+    f'&os_version={DIRECTORY_APP.os_version}'
+    f'&manifest_version_code={DIRECTORY_APP.version_code}'
+    '&resolution=1080*1920'
+    '&dpi=480'
+    f'&update_version_code={DIRECTORY_APP.version_code}'
+    f'&pv_player={DIRECTORY_APP.version_code}'
+    '&='
+    '&need_personal_recommend=1'
+    '&player_so_load=1'
+    '&is_android_pad_screen=0'
+    '&host_abi=arm64-v8a'
+    '&dragon_device_type=phone'
+    '&rom_version=FRD-AL10+8.0.0.556%28C00%29'
+    '&compliance_status=0'
+)
 SEARCH_SUFFIX=('&tab_name=store&pad_column_cover=0&is_first_enter_search=false&iid={install_id}'
     '&device_id={device_id}&ac=wifi&channel=xiaomi_1967_64&aid=1967&app_name=novelapp'
     '&version_code=65132&version_name=6.5.1.32&device_platform=android&os=android&ssmix=a'
@@ -69,6 +146,74 @@ SEARCH_SUFFIX=('&tab_name=store&pad_column_cover=0&is_first_enter_search=false&i
 
 class DirectError(RuntimeError):
     pass
+
+
+def _empty_playback_response_message(response, video_id):
+    """只输出安全的响应元数据，不记录 URL、请求头、令牌或设备标识。"""
+    def header(name):
+        value = str(response.headers.get(name) or '未提供')
+        return ' '.join(value.split())[:100]
+
+    history = '>'.join(str(item.status_code) for item in response.history) or '无'
+    return (
+        f'HTTP {response.status_code}，响应体 0 字节；视频={video_id}；'
+        f'Content-Length={header("Content-Length")}；'
+        f'Content-Type={header("Content-Type")}；'
+        f'Content-Encoding={header("Content-Encoding")}；'
+        f'Transfer-Encoding={header("Transfer-Encoding")}；'
+        f'Redirect={history}'
+    )
+
+
+def _playback_request_summary(response, expected_method, expected_body):
+    """只比较已发出的请求结构，绝不输出 URL、请求凭据或原始正文。"""
+    request=getattr(response,'request',None)
+    if request is None:
+        return '请求校验=无已发送请求信息'
+    headers=request.headers
+    raw=request.body
+    size=len(raw) if isinstance(raw,(bytes,bytearray)) else (0 if raw is None else None)
+    if raw is None:
+        same_body=not expected_body
+    elif size is None:
+        same_body=False
+    else:
+        same_body=(raw==expected_body)
+    raw_length=str(headers.get('Content-Length') or '')
+    declared=(int(raw_length) if raw_length.isascii() and raw_length.isdecimal()
+              and len(raw_length)<=12 else None)
+    valid_len=(declared==size) if raw_length else (size==0)
+    media=str(headers.get('Content-Type') or '').split(';',1)[0].strip().lower()
+    media=('无' if not media else 'JSON' if media=='application/json'
+           else '二进制' if media=='application/octet-stream' else '其他')
+    encoding=str(headers.get('Content-Encoding') or '').strip().lower()
+    encoding=('无' if not encoding else 'gzip' if encoding=='gzip'
+              else 'identity' if encoding=='identity' else '其他')
+    gzip_body=bool(size and raw[:2]==b'\x1f\x8b')
+    gzip_ok=(encoding=='gzip')==gzip_body if size is not None else False
+    match=lambda ok: '一致' if ok else '不一致'
+    return (f'请求校验=方法{match(request.method==expected_method)}，'
+            f'请求体{size if size is not None else "未知"}字节/内容{match(same_body)}，'
+            f'长度{match(valid_len)}，类型={media}，编码={encoding}/{match(gzip_ok)}')
+
+
+class CatalogAuthorizationStopped(DirectError):
+    """目录明确返回授权拒绝；不换设备，不进入备用目录。"""
+
+
+class _PlaybackRequestStopped(DirectError):
+    """取流因上游拒绝、共享暂停或本地时限而停止。"""
+
+
+def _playback_http_response(send):
+    """每个既有入口只派发一次；不对已收到的 HTTP 200 空响应原样复探。"""
+    response = send()
+    if response.status_code in (401, 403):
+        raise _PlaybackRequestStopped(f'上游 HTTP {response.status_code}，未获授权，不再尝试')
+    if response.status_code == 429:
+        raise _PlaybackRequestStopped('上游 HTTP 429，请求受限，不再尝试')
+    response.raise_for_status()
+    return response
 
 
 def _diagnostic_json(response, stage):
@@ -138,13 +283,13 @@ def register_phoenix_device(*, mock_origin=None, timeout=20)->dict:
         'is_track_limited':'false','query_times':'1','id':info['oaid'],
         'time':str(now-200)}
     head={
-        'display_name':'红果免费短剧','update_version_code':73932,
-        'manifest_version_code':73932,'app_version_minor':'7.3.9.32',
-        'aid':8662,'channel':'xiaomi_8662_64','package':'com.phoenix.read',
-        'app_version':'7.3.9.32','version_code':73932,
-        'os':'Android','os_version':'14','os_api':34,
-        'device_model':'23127PN0CC','device_brand':'Xiaomi',
-        'device_manufacturer':'Xiaomi','cpu_abi':'arm64-v8a',
+        'display_name':'红果免费短剧','update_version_code':int(DETAIL_APP.version_code),
+        'manifest_version_code':int(DETAIL_APP.version_code),'app_version_minor':DETAIL_APP.version_name,
+        'aid':int(DETAIL_APP.app_id),'channel':DETAIL_APP.channel,'package':'com.phoenix.read',
+        'app_version':DETAIL_APP.version_name,'version_code':int(DETAIL_APP.version_code),
+        'os':'Android','os_version':DETAIL_APP.os_version,'os_api':int(DETAIL_APP.os_api),
+        'device_model':DETAIL_APP.device_type,'device_brand':DETAIL_APP.device_brand,
+        'device_manufacturer':DETAIL_APP.device_brand,'cpu_abi':'arm64-v8a',
         'language':'zh','timezone':8,'access':'wifi','region':'CN',
         'tz_name':'Asia/Shanghai','tz_offset':28800,
         'cdid':info['cdid'],'openudid':info['openudid'],
@@ -160,10 +305,7 @@ def register_phoenix_device(*, mock_origin=None, timeout=20)->dict:
     if mock_origin:
         u=urlsplit(url)
         url=mock_origin.rstrip('/')+u.path+'?'+u.query
-    ua=('com.phoenix.read/73932 (Linux; U; Android 14; zh_CN; '
-        '23127PN0CC; Build/UKQ1.230804.001; '
-        'Cronet/TTNetVersion:8d40f833 2026-03-03 '
-        'QuicVersion:21ac1950 2025-11-18)')
+    ua=DETAIL_APP.user_agent
     headers={'Content-Type':'application/octet-stream;tt-data=a',
              'log-encode-type':'gzip','sdk-version':'2',
              'passport-sdk-version':'5051452',
@@ -182,18 +324,13 @@ def register_phoenix_device(*, mock_origin=None, timeout=20)->dict:
     install_id=str(result.get('install_id_str') or result.get('install_id') or '')
     if not device_id.strip() or device_id=='0' or not install_id.strip() or install_id=='0':
         raise DirectError('红果设备注册未返回可用的设备ID')
-    cookies=getattr(response,'cookies',None)
-    def cookie(name):
-        if cookies is None:return ''
-        try:return str(cookies.get(name) or '')
-        except (AttributeError,TypeError):return ''
+    cookie_fields=registered_cookie_fields(getattr(response,'cookies',None),install_id)
     return {'device_id':device_id,'install_id':install_id,'cdid':info['cdid'],
-            'ttreq':cookie('ttreq'),'store_region':cookie('store-region'),
-            'store_region_src':cookie('store-region-src'),
+            **cookie_fields,
             'openudid':info['openudid'],'app_id':'8662','app_name':'novelread',
-            'registered_version_code':'73932','version_name':'7.3.9.32',
-            'channel':'xiaomi_8662_64','device_type':'23127PN0CC',
-            'os_version':'14','user_agent':ua,'origin':'server_registered',
+            'registered_version_code':DETAIL_APP.version_code,'version_name':DETAIL_APP.version_name,
+            'channel':DETAIL_APP.channel,'device_type':DETAIL_APP.device_type,
+            'os_version':DETAIL_APP.os_version,'user_agent':ua,'origin':'server_registered',
             'server_verified':False,'status':'active',
             'created_time':time.strftime('%Y-%m-%d %H:%M:%S')}
 
@@ -272,12 +409,14 @@ def generate_local_device(app_id='1967') -> dict:
 
 class DevicePool:
     """可导入什锦铺原始 JSON 池，自动注册并轮询，线程安全落盘。"""
-    def __init__(self,path:str,desired=5,mock_origin=None):
+    def __init__(self,path:str,desired=5,mock_origin=None,*,playback_observer=None):
         self.path=Path(path)
         self.desired=desired
         self.mock_origin=mock_origin
+        self._playback_observer=playback_observer
         self._lock=threading.RLock()
-        self._seq=0
+        # 按 (应用, 用途) 分开轮询，不把游标写入 JSON。
+        self._seq_by_scope={}
         self._devices=[]
         self.path.parent.mkdir(parents=True,exist_ok=True)
         if self.path.exists():
@@ -292,12 +431,20 @@ class DevicePool:
 
     def _save(self):
         output={'android':self._devices,'last_update':time.strftime('%Y-%m-%d %H:%M:%S')}
-        temp=self.path.with_name(self.path.name+'.tmp')
-        with temp.open('w',encoding='utf-8') as f:
-            json.dump(output,f,ensure_ascii=False,indent=2)
-        try: os.chmod(temp,0o600)
-        except OSError: pass
-        os.replace(temp,self.path)
+        # 临时文件与正式文件同目录，每次写入独占一个文件；
+        # Windows 下先关闭临时文件，再原子替换正式文件。
+        temp=None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=self.path.parent,
+                    prefix=f'.{self.path.name}.',suffix='.tmp',delete=False) as f:
+                temp=Path(f.name)
+                json.dump(output,f,ensure_ascii=False,indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp,self.path)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
 
     def ensure(self, count=None, *, app_id='1967'):
         """Fill the app-specific device cache; Phoenix always uses real registrations.
@@ -351,22 +498,28 @@ class DevicePool:
                 self._save()
             return len(self._devices)
 
-    def get(self, app_id='1967'):
-        """Prefer cached real Phoenix identities, register once on an empty pool."""
+    def _registered_playback_devices(self):
+        return [d for d in self._devices
+                if str(d.get('app_id','1967'))=='8662'
+                and d.get('origin')=='server_registered']
+
+    def peek_playback(self):
+        """Return the next playback record without registering or updating counts."""
+        with self._lock:
+            same=self._registered_playback_devices()
+            return dict(same[0]) if same else None
+
+    def get(self, app_id='1967', *, purpose='general'):
+        """设备候选仍按应用筛选；目录等普通调用不消耗取流游标。"""
         app_id=str(app_id)
+        scope=(app_id,purpose)
         with self._lock:
             if app_id=='8662':
-                same=[d for d in self._devices
-                      if str(d.get('app_id','1967'))=='8662'
-                      and d.get('origin')=='server_registered']
+                same=self._registered_playback_devices()
                 if not same:
-                    # First use: register --devices count, then persist locally.
-                    # An existing registered device (e.g. the Actions prefill)
-                    # is reused without registering the remaining default slots.
+                    # Preserve initial registration policy; never rotate from the diagnostic.
                     self.ensure(self.desired,app_id='8662')
-                    same=[d for d in self._devices
-                          if str(d.get('app_id','1967'))=='8662'
-                          and d.get('origin')=='server_registered']
+                    same=self._registered_playback_devices()
             else:
                 same=[d for d in self._devices if str(d.get('app_id','1967'))==app_id]
                 if not same:
@@ -374,9 +527,16 @@ class DevicePool:
                     self._devices.append(device)
                     self._save()
                     same=[device]
-            device=same[self._seq%len(same)]
-            self._seq+=1
+            if app_id=='8662' and purpose=='playback':
+                # Persisted order is stable across processes; do not rotate to evade a denial.
+                device=same[0]
+            else:
+                seq=self._seq_by_scope.get(scope,0)
+                device=same[seq%len(same)]
+                self._seq_by_scope[scope]=seq+1
             device['use_count']=int(device.get('use_count',0))+1
+            if app_id=='8662' and purpose=='playback' and self._playback_observer is not None:
+                self._playback_observer(dict(device))
             return dict(device)
 
     def mark_verified(self, device_id):
@@ -554,19 +714,225 @@ def parse_v5_sources(payload,vid, *, include_bytevc2=False, fetch_fallback=None)
             'key_hex':output[0]['key_hex'] if output else '', 'variants':output}
 
 
+_PLAYBACK_TIME_BUDGET = 45.0
+_PLAYBACK_QUEUE_BUDGET = 90.0
+_PLAYBACK_EMPTY_EPISODE_LIMIT = 2
+
+
+class _PlaybackBudget:
+    """首次派发才开始取流计时；后续共享锁和发送间隔另计入累计排队预算。"""
+
+    def __init__(self, seconds=_PLAYBACK_TIME_BUDGET, *,
+                 queue_limit=_PLAYBACK_QUEUE_BUDGET, clock=time.monotonic):
+        self.clock=clock
+        self.started=clock()
+        self.seconds=seconds
+        self.queue_limit=queue_limit
+        self.first_sent=None
+        self.queue_at_first_send=0.0
+        self.queue_seconds=0.0
+        self.request_seconds=0.0
+        self.request_count=0
+
+    def begin_request(self, now):
+        if self.first_sent is None:
+            self.first_sent=now
+            self.queue_at_first_send=self.queue_seconds
+        self.request_count+=1
+
+    def remaining(self):
+        remaining=self.seconds
+        if self.first_sent is not None:
+            active=self.clock()-self.first_sent-(self.queue_seconds-self.queue_at_first_send)
+            remaining-=max(0.0,active)
+        if remaining<=0:
+            raise _PlaybackRequestStopped('本集取流时限已到，不再发送请求')
+        return remaining
+
+    def queue_remaining(self):
+        remaining=self.queue_limit-self.queue_seconds
+        if remaining<=0:
+            raise _PlaybackRequestStopped('本集累计排队时限已到，未发送请求')
+        return remaining
+
+
+class _PlaybackCooldown:
+    """Per-project cooldown, independent of the device pool; contains only time markers."""
+
+    def __init__(self, path, *, wall=time.time):
+        self.path=Path(path)
+        self.wall=wall
+        self._until_ms=0
+
+    def remaining(self):
+        now=int(self.wall()*1000)
+        try:
+            files=list(self.path.glob('until-*.json'))
+        except OSError:
+            raise _PlaybackRequestStopped('无法读取取流冷却状态，已停止取流') from None
+        for marker in files:
+            suffix=marker.stem[6:]
+            if not (suffix.isascii() and suffix.isdecimal() and len(suffix)<=25):
+                continue
+            until=int(suffix)
+            if until>now:
+                self._until_ms=max(self._until_ms,until)
+            else:
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return max(0,(self._until_ms-now+999)//1000)
+
+    def record(self, retry_after):
+        now=int(self.wall()*1000)
+        raw=str(retry_after or '').strip()
+        until=now+60000
+        if raw.isascii() and raw.isdecimal():
+            # An unusually large valid delay must not be shortened to the default.
+            until=now+int(raw[:20])*1000
+        elif raw:
+            try:
+                value=parsedate_to_datetime(raw)
+                if value.tzinfo is not None:
+                    until=max(now,int(value.timestamp()*1000))
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+        self._until_ms=max(self._until_ms,until)
+        self.path.mkdir(parents=True,exist_ok=True)
+        marker=self.path/f'until-{until}.json'
+        tmp=self.path/f'.cooldown-{uuid.uuid4().hex}.tmp'
+        try:
+            tmp.write_text(json.dumps({'until_epoch_ms':until}),encoding='utf8')
+            os.replace(tmp,marker)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+class _PlaybackRequestGate:
+    """Only pace playback metadata; video file transfers keep their own parallelism."""
+
+    def __init__(self, *, interval=3.0, clock=time.monotonic, sleep=time.sleep, cooldown=None):
+        self._lock=threading.RLock()
+        self._interval=interval
+        self._clock=clock
+        self._sleep=sleep
+        self._next=0.0
+        self._stop_reason=None
+        self._cooldown=cooldown
+        self._empty_episodes=set()
+
+    def note_episode(self, video_id, *, all_empty):
+        """仅完整跑完候选且全为 HTTP 200 空响应的不同集计数。"""
+        with self._lock:
+            if self._stop_reason is not None:
+                return
+            if not all_empty:
+                self._empty_episodes.clear()
+                return
+            self._empty_episodes.add(str(video_id))
+            if len(self._empty_episodes)>=_PLAYBACK_EMPTY_EPISODE_LIMIT:
+                self._stop_reason=(
+                    f'连续 {len(self._empty_episodes)} 集所有取流入口均返回 HTTP 200 空响应；'
+                    '本次运行停止发新的取流请求'
+                )
+                print('[drama-direct] '+self._stop_reason,file=sys.stderr,flush=True)
+
+    def check(self):
+        if self._stop_reason is not None:
+            raise _PlaybackRequestStopped(self._stop_reason)
+        remaining=self._cooldown.remaining() if self._cooldown is not None else 0
+        if remaining:
+            raise _PlaybackRequestStopped(f'上次取流 HTTP 429 的冷却还剩 {remaining} 秒，本次不发取流请求')
+
+    @contextmanager
+    def turn(self,budget):
+        self.check()
+        start=self._clock()
+        acquired=self._lock.acquire(timeout=budget.queue_remaining())
+        budget.queue_seconds+=self._clock()-start
+        if not acquired:
+            raise _PlaybackRequestStopped('本集取流排队超时，未发送请求')
+        try:
+            self.check()
+            budget.queue_remaining()
+            budget.remaining()
+            yield
+        finally:
+            self._lock.release()
+
+    def send(self,request,budget,base_timeout):
+        with self.turn(budget):
+            delay=self._next-self._clock()
+            if delay>0:
+                if delay>=budget.queue_remaining():
+                    raise _PlaybackRequestStopped('本集累计排队余量不足以等待发送间隔，未发送请求')
+                start=self._clock()
+                self._sleep(delay)
+                budget.queue_seconds+=self._clock()-start
+            self.check()
+            budget.queue_remaining()
+            remaining=budget.remaining()
+            self._next=self._clock()+self._interval
+            connect,read=base_timeout if isinstance(base_timeout,tuple) else (base_timeout,base_timeout)
+            timeout=_HTTPTimeout(total=remaining,
+                                 connect=min(remaining,connect) if connect is not None else remaining,
+                                 read=min(remaining,read) if read is not None else remaining)
+            start=self._clock()
+            budget.begin_request(start)
+            try:
+                response=request(timeout)
+            finally:
+                budget.request_seconds+=self._clock()-start
+            if response.status_code==429:
+                self.rate_limited(response.headers.get('Retry-After'), 'HTTP 429')
+            budget.remaining()
+            return response
+
+    def rate_limited(self, retry_after, status):
+        with self._lock:
+            self._stop_reason=f'上游 {status}，本次运行停止发新的取流请求'
+            if self._cooldown is not None:
+                try:
+                    self._cooldown.record(str(retry_after or ''))
+                    self._stop_reason+='；冷却已保存'
+                except OSError:
+                    self._stop_reason+='；无法保存跨进程冷却'
+            raise _PlaybackRequestStopped(self._stop_reason)
+
+
 class DirectClient:
     """不访问本地 Rust HTTP；每个请求选择设备、实时生成签名，直连上游。"""
     def __init__(self,pool:DevicePool,*,timeout=(10,40),mock_origin=None):
         self.pool=pool
         self.timeout=timeout
         self.mock_origin=mock_origin
+        self._search_client=HongguoSearchClient(pool,timeout=timeout,mock_origin=mock_origin)
+        self._playback_session=requests.Session()
+        self._playback_gate=_PlaybackRequestGate(
+            cooldown=None if mock_origin else _PlaybackCooldown(
+                Path(__file__).resolve().with_name('.playback_cooldown')))
+
+    def close(self):
+        """释放取流连接池。应在所有取流任务结束后调用。"""
+        self._playback_session.close()
+
+    def _send_playback_http(self,method,url,*,headers,timeout,body=None):
+        """复用同主机连接，不把上一次请求的 Cookie 带到下次。调用方持有取流锁。"""
+        headers={k:v for k,v in headers.items() if k.lower()!='connection'}
+        try:
+            return self._playback_session.request(
+                method,self._url(url),headers=headers,data=body,timeout=timeout)
+        finally:
+            self._playback_session.cookies.clear()
 
     def _url(self,url):
         if not self.mock_origin:return url
         u=urlsplit(url)
         return self.mock_origin.rstrip('/')+u.path+('?' +u.query if u.query else '')
 
-    def request(self,url,*,method='GET',body=None,headers=None,sign=True,retries=2,device_app_id=None):
+    def request(self,url,*,method='GET',body=None,headers=None,sign=True,retries=2,device_app_id=None,
+                catalog=False):
         last=None
         for attempt in range(retries):
             app_id=str(device_app_id or parse_qs(urlsplit(url).query).get('aid',['1967'])[0])
@@ -583,52 +949,58 @@ class DirectClient:
                 hdr['x-ss-dp']='8662'
                 hdr['lc']='101'
                 hdr['x-reading-request']=f"{int(time.time()*1000)}-{secrets.randbelow(2**31)}"
-                if dev.get('ttreq'):
-                    hdr['Cookie']=('passport_csrf_token=; passport_csrf_token_default=; '
-                                   'store-region='+str(dev.get('store_region') or '')+'; '
-                                   'store-region-src='+str(dev.get('store_region_src') or '')+'; '
-                                   'install_id='+str(dev['install_id'])+'; '
-                                   'ttreq='+str(dev['ttreq']))
+                cookie=guest_cookie_header(target,dev,enabled=DETAIL_APP.send_guest_cookie)
+                if cookie:
+                    hdr['Cookie']=cookie
             if sign:hdr.update(sign_headers(query,body,install_id=str(dev.get('install_id',''))))
             try:
                 r=requests.request(method,self._url(target),data=body,headers=hdr,timeout=self.timeout)
-                if r.status_code in (401,403):
-                    self.pool.replace_rejected(dev['device_id'],app_id=app_id)
-                    last=DirectError(f'上游 HTTP {r.status_code} 拒绝设备，已尝试池内替换或注册')
-                    continue
+                if r.status_code in (401,403,429):
+                    raise CatalogAuthorizationStopped(f'上游 HTTP {r.status_code}，停止重试')
                 r.raise_for_status()
                 j=_diagnostic_json(r, "通用API请求")
                 if not isinstance(j,dict):raise DirectError('接口返回非JSON对象')
-                if str(j.get('code')) in ('401','403'):
-                    self.pool.replace_rejected(dev['device_id'],app_id=app_id)
-                    last=DirectError('上游业务响应拒绝该设备，已尝试替换或注册')
-                    continue
+                if str(j.get('code')) in ('401','403','429'):
+                    raise CatalogAuthorizationStopped(f"上游业务码 {j['code']}，停止重试")
                 message=str(j.get('message') or j.get('error') or '')
                 failed=j.get('success') is False or j.get('code') not in (None,0,'0',200,'200')
                 if failed:
-                    if (app_id=='8662' and (dev.get('origin')=='local_generated' or not dev.get('ttreq'))
-                            and attempt+1<retries and '已下架' in message):
-                        # A local candidate is not an installed Phoenix app.
-                        # Retry once with a genuine Phoenix registration,
-                        # without interpreting this response as delisting.
-                        self.pool.replace_rejected(dev['device_id'],app_id=app_id)
-                        last=DirectError('红果匿名设备未注册，已重试正式设备')
-                        continue
                     raise DirectError(f"上游业务码={j.get('code')}，信息={message}")
                 self.pool.mark_verified(dev['device_id'])
                 return j
+            except CatalogAuthorizationStopped:
+                raise
             except (requests.RequestException,ValueError,DirectError) as exc:
                 last=exc
                 if attempt+1<retries:time.sleep(0.4*(attempt+1))
         raise DirectError(f'上游请求失败：{last}')
 
-    def search(self,keyword:str,offset=0,count=10,tab_type=11):
-        esc=quote_plus
-        url=('https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/search/tab/v?'
-             + f'bookshelf_search_plan=4&offset={offset}&user_is_login=1&bookstore_tab=2&passback={offset}'
-             + f'&query={esc(keyword)}&count={count}&search_source=1&clicked_content=search_history'
-             + f'&use_lynx=false&use_correct=true&tab_type={quote_plus(str(tab_type))}'+SEARCH_SUFFIX)
-        return self.request(url,headers={'User-Agent':DRAGON_UA})
+    def search(self,keyword:str,offset=0,count=20,tab_type='all',*,source='auto'):
+        """移植自 N3urda/hongguoTV：App 签名搜索 / 官网搜索回退 / 444 自动切换。"""
+        keyword=keyword.strip()
+        if not keyword or count<1 or offset<0 or offset%count:
+            raise DirectError('无效的关键词或搜索分页偏移量')
+        page=(offset//count)+1
+        try:
+            page_res=self._search_client.search(keyword,page=page,tab_type=tab_type,source=source)
+        except SearchError as exc:
+            raise DirectError(str(exc)) from exc
+        return {
+            'data': {
+                'items': [item.to_dict() for item in page_res.items],
+                'has_more': page_res.has_more,
+                'search_id': page_res.search_id,
+                'passback': page_res.passback,
+                'next_offset': page_res.next_offset,
+            }
+        }
+
+    def search_suggestions(self,keyword:str)->list[str]:
+        """移植自 N3urda/hongguoTV：搜索联想词接口。"""
+        try:
+            return self._search_client.search_suggestions(keyword)
+        except SearchError as exc:
+            raise DirectError(str(exc)) from exc
 
     def series_heat_batch(self, series_ids):
         """Read actual heat from the short-drama batch-detail endpoint.
@@ -673,6 +1045,8 @@ class DirectClient:
                     raise DirectError('批量详情没有返回 data')
                 return data
             except (requests.RequestException, ValueError, TypeError, DirectError) as exc:
+                if isinstance(exc,CatalogAuthorizationStopped):
+                    raise
                 errors.append(f'{route}: {exc}')
         raise DirectError('热度批量详情失败：'+'; '.join(errors))
 
@@ -721,6 +1095,8 @@ class DirectClient:
             if isinstance(rows, (list, dict)) and rows:
                 return response
             errors.append('/novel/player/video_detail/v1/ (upstream): missing video_list')
+        except CatalogAuthorizationStopped:
+            raise
         except (requests.RequestException, ValueError, TypeError, DirectError) as exc:
             errors.append('/novel/player/video_detail/v1/ (upstream): '+str(exc))
         # Original ch6vip build uses a 71332 detail fingerprint and the
@@ -732,12 +1108,14 @@ class DirectClient:
             if isinstance(rows,(list,dict)) and rows:
                 return response
             errors.append('/novel/player/video_detail/v1/ (71332 upstream): missing video_list')
+        except CatalogAuthorizationStopped:
+            raise
         except (requests.RequestException,ValueError,TypeError,DirectError) as exc:
             errors.append('/novel/player/video_detail/v1/ (71332 upstream): '+str(exc))
         for route, payload in attempts:
             try:
                 response = self.request(base + route + '?' + query, method='POST',
-                                        body=json_body(payload), headers=headers)
+                                        body=json_body(payload), headers=headers, catalog=True)
                 data = response.get('data', {})
                 record = data.get(series_id) if isinstance(data, dict) else None
                 if not isinstance(record, dict):
@@ -747,13 +1125,15 @@ class DirectClient:
                 if isinstance(rows, (list, dict)) and rows:
                     return response
                 raise DirectError('响应没有有效 video_list')
+            except CatalogAuthorizationStopped:
+                raise
             except (requests.RequestException, ValueError, TypeError, DirectError) as exc:
                 errors.append(f'{route}: {exc}')
         # The official single-series detail endpoint can succeed even when
         # batch/preload scenes reject a title or a given anonymous device.
         for label, callable_request in (
             ('/novel/player/video_detail/v1/ (standard)', lambda: self.request(
-                VIDEO_DETAIL_URL, method='POST', headers=headers,
+                VIDEO_DETAIL_URL, method='POST', headers=headers, catalog=True,
                 body=json_body({
                     'series_id': series_id,
                     'biz_param': {
@@ -773,10 +1153,14 @@ class DirectClient:
                 if isinstance(video, dict) and video.get('video_list'):
                     return response
                 raise DirectError('单剧详情没有有效 video_list')
+            except CatalogAuthorizationStopped:
+                raise
             except (requests.RequestException, ValueError, TypeError, DirectError) as exc:
                 errors.append(f'{label}: {exc}')
         try:
             return self.web_series(series_id)
+        except CatalogAuthorizationStopped:
+            raise
         except (requests.RequestException, ValueError, TypeError, DirectError) as exc:
             errors.append('官网 _ROUTER_DATA 详情: '+str(exc))
         raise DirectError('所有剧集目录来源均失败（不代表作品下架）：'
@@ -805,6 +1189,8 @@ class DirectClient:
         for attempt in range(3):
             try:
                 response=requests.get(self._url(url),headers=headers,timeout=self.timeout)
+                if response.status_code in (401,403,429):
+                    raise CatalogAuthorizationStopped(f'上游 HTTP {response.status_code}，停止重试')
                 response.raise_for_status()
                 html=response.text
                 if len(html)>16*1024*1024:
@@ -841,6 +1227,8 @@ class DirectClient:
                     'series_sub_title_list':info.get('series_sub_title_list') or [],
                 }
                 return {'code':0,'data':{series_id:{'video_data':detail}}}
+            except CatalogAuthorizationStopped:
+                raise
             except (requests.RequestException, ValueError, TypeError, DirectError) as exc:
                 last=exc
                 if attempt<2:
@@ -851,7 +1239,8 @@ class DirectClient:
         esc=quote_plus
         url=('https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/directory/all_items/v?'
              +f'book_type=0&item_data_list_md5=&catalog_data_md5=&book_id={esc(series_id)}'+DIRECTORY_SUFFIX)
-        return self.request(url,headers={'User-Agent':'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36'})
+        return self.request(url,headers={'User-Agent':DIRECTORY_APP.user_agent},
+                            device_app_id=DIRECTORY_APP.pool_app_id)
 
     def upstream_info(self, series_id):
         """Reproduce the original novel-sound video_detail request with its device pool.
@@ -864,7 +1253,7 @@ class DirectClient:
             'need_mp4_align':False,'source':5,
             'use_os_player':False,'video_id_type':1}})
         return self.request(
-            UPSTREAM_DETAIL_URL,method='POST',body=body,device_app_id='1967',
+            UPSTREAM_DETAIL_URL,method='POST',body=body,device_app_id=DETAIL_COMPAT.pool_app_id,catalog=True,
             headers={'User-Agent':UPSTREAM_DETAIL_UA,
                      'Accept':'application/json; charset=utf-8,application/x-protobuf',
                      'Content-Type':'application/json','x-xs-from-web':'0',
@@ -874,11 +1263,24 @@ class DirectClient:
         body=json_body({'series_id':str(series_id),'biz_param':{'device_level':3,
             'need_all_video_definition':True,'need_mp4_align':False,'source':5,
             'use_os_player':False,'video_id_type':1}})
-        return self.request(VIDEO_DETAIL_URL,method='POST',body=body,
+        return self.request(VIDEO_DETAIL_URL,method='POST',body=body,catalog=True,
                   headers={'User-Agent':VIDEO_DETAIL_UA,'Accept':'application/json; charset=utf-8,application/x-protobuf',
                   'Content-Type':'application/json','x-xs-from-web':'0','sdk-version':'2'})
 
     def _source_upstream_v5(self, video_id, *, include_bytevc2=False):
+        budget=_PlaybackBudget()
+        try:
+            return self._source_upstream_v5_with_budget(
+                video_id,budget,include_bytevc2=include_bytevc2)
+        finally:
+            elapsed=budget.clock()-budget.started
+            print(f'[drama-direct] 取流耗时 视频={video_id}，'
+                  f'排队={budget.queue_seconds:.2f}s，请求={budget.request_seconds:.2f}s，'
+                  f'总计={elapsed:.2f}s，已发={budget.request_count}，'
+                  f'取流预算={budget.seconds:.0f}s，排队预算={budget.queue_limit:.0f}s',
+                  file=sys.stderr,flush=True)
+
+    def _source_upstream_v5_with_budget(self, video_id, budget, *, include_bytevc2=False):
         """2026-12 实测协议路径；用同一正式注册的设备ID，不修改设备池。"""
         routes=(
             ('player_v1_device',
@@ -898,7 +1300,11 @@ class DirectClient:
              'GET',1,'tab'),
         )
         failures=[]
-        device=self.pool.get(app_id='8662')
+        empty_routes=0
+        self._playback_gate.check()
+        budget.remaining()
+        # Mobile V5 uses anonymous transport; no website/account/device Cookie.
+        device=self.pool.get(app_id=PLAYBACK_V5.pool_app_id,purpose='playback')
         for route,base,method,level,scene in routes:
             try:
                 if method=='POST':
@@ -915,28 +1321,40 @@ class DirectClient:
                            'need_all_video_definition':'1','need_mp4_align':'0',
                            'use_os_player':'0','video_platform':'1024','source':'0',
                            'from_video_id':''}
-                url,headers=sign_v5(base,body,device,profile='device_74532',extra_query=extra)
-                headers['Connection']='close'
-                if method=='GET':
-                    headers.pop('Content-Type',None)
-                    headers.pop('Content-Encoding',None)
-                    headers.pop('x-ss-stub',None)
-                    response=requests.get(self._url(url),headers=headers,timeout=self.timeout)
-                else:
-                    response=requests.post(self._url(url),headers=headers,data=body,timeout=self.timeout)
-                if response.status_code in (401,403):
-                    raise DirectError(f'上游HTTP {response.status_code}，设备未获授权')
-                response.raise_for_status()
-                if not response.content:
-                    raise DirectError('HTTP 200 但响应体为0字节')
-                data=_diagnostic_json(response,'V5 '+route) if '_diagnostic_json' in globals() else response.json()
-                if not isinstance(data,dict):raise DirectError('非JSON对象')
+                with self._playback_gate.turn(budget):
+                    url,headers=sign_v5(base,body,device,profile='device_74532',extra_query=extra)
+                    if method=='GET':
+                        headers.pop('Content-Type',None)
+                        headers.pop('Content-Encoding',None)
+                        headers.pop('x-ss-stub',None)
+                    response=_playback_http_response(
+                        lambda: self._playback_gate.send(
+                            lambda timeout: self._send_playback_http(
+                                method,url,headers=headers,timeout=timeout,
+                                body=body if method=='POST' else None),
+                            budget,self.timeout))
+                    if not response.content:
+                        if response.status_code==200:
+                            empty_routes+=1
+                            if empty_routes==len(routes):
+                                self._playback_gate.note_episode(video_id,all_empty=True)
+                        sent=_playback_request_summary(response,method,body)
+                        raise DirectError(_empty_playback_response_message(response,video_id)+'；'+sent)
+                    # 非空响应会打断连空计数，即使它随后解析失败。
+                    self._playback_gate.note_episode(video_id,all_empty=False)
+                    data=_diagnostic_json(response,'V5 '+route)
+                    if not isinstance(data,dict):raise DirectError('非JSON对象')
+                    code=str(data.get('code'))
+                    if code in ('401','403'):
+                        raise _PlaybackRequestStopped(f'取流未获授权（业务码 {code}），不再尝试')
+                    if code=='429':
+                        self._playback_gate.rate_limited(response.headers.get('Retry-After'), '业务码 429')
                 if data.get('success') is False or data.get('code') not in (None,0,'0',200,'200'):
                     raise DirectError(f"业务响应 code={data.get('code')}, message={str(data.get('message') or data.get('error') or '')[:140]}")
                 def fetch_fallback(fallback_url):
-                    response=requests.get(self._url(fallback_url),headers={'User-Agent':
+                    response=self._playback_gate.send(lambda timeout: requests.get(self._url(fallback_url),headers={'User-Agent':
                         'com.xs.fm/632 (Linux; U; Android 15; zh_CN; 23049RAD8C; Build/AQ3A.250226.002)'},
-                        timeout=self.timeout)
+                        timeout=timeout),budget,self.timeout)
                     response.raise_for_status()
                     return response.json()
                 parsed=parse_v5_sources(data,str(video_id),include_bytevc2=include_bytevc2,
@@ -944,13 +1362,15 @@ class DirectClient:
                 if not parsed.get('variants'):
                     raise DirectError('无兼容的视频档位')
                 self.pool.mark_verified(device['device_id'])
-                print(f'[drama-direct] V5 取流成功: {route}, 视频={video_id}',file=sys.stderr,flush=True)
+                sent=_playback_request_summary(response,method,body)
+                print(f'[drama-direct] V5 取流成功: {route}, 视频={video_id}；{sent}',
+                      file=sys.stderr,flush=True)
                 return parsed
             except (requests.RequestException, ValueError, DirectError) as exc:
                 reason=f'{route}: {type(exc).__name__}: {exc}'
                 failures.append(reason)
                 print('[drama-direct] '+reason,file=sys.stderr,flush=True)
-                if '未获授权' in str(exc):
+                if isinstance(exc,_PlaybackRequestStopped) or '未获授权' in str(exc):
                     break
         raise DirectError('视频取流失败: '+'; '.join(failures))
 
@@ -966,27 +1386,22 @@ class DirectClient:
         base='https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1'
         last=None
         for i in range(2):
-            dev=self.pool.get(app_id='8662')
+            dev=self.pool.get(app_id='8662',purpose='playback')
             url,headers=sign_v5(base,body,dev)
             headers['x-ss-dp']='8662'
             headers['lc']='101'
-            if dev.get('ttreq'):
-                headers['Cookie']=('passport_csrf_token=; passport_csrf_token_default=; '
-                                   'store-region='+str(dev.get('store_region') or '')+'; '
-                                   'store-region-src='+str(dev.get('store_region_src') or '')+'; '
-                                   'install_id='+str(dev['install_id'])+'; '
-                                   'ttreq='+str(dev['ttreq']))
+            cookie=guest_cookie_header(url,dev,enabled=True)
+            if cookie:
+                headers['Cookie']=cookie
             try:
                 response=requests.post(self._url(url),headers=headers,data=body,timeout=self.timeout)
-                if response.status_code in (401,403):
-                    self.pool.replace_rejected(dev['device_id'],app_id='8662')
-                    raise DirectError('V5设备鉴权失败，已尝试替换或注册')
+                if response.status_code in (401,403,429):
+                    raise _PlaybackRequestStopped(f'取流 HTTP {response.status_code}，停止重试')
                 response.raise_for_status()
                 data=_diagnostic_json(response, "V5视频取流")
                 if not isinstance(data,dict):raise DirectError('V5没有返回JSON对象')
-                if str(data.get('code')) in ('401','403'):
-                    self.pool.replace_rejected(dev['device_id'],app_id='8662')
-                    raise DirectError('V5业务响应拒绝设备，已尝试替换或注册')
+                if str(data.get('code')) in ('401','403','429'):
+                    raise _PlaybackRequestStopped(f"取流业务码 {data['code']}，停止重试")
                 if data.get('success') is False or data.get('code') not in (None,0,'0',200,'200'):
                     raise DirectError(str(data.get('message') or data.get('error') or data.get('code')))
                 self.pool.mark_verified(dev['device_id'])
@@ -1004,6 +1419,8 @@ class DirectClient:
                 if not result['variants']:
                     raise DirectError('V5未返回兼容的清晰度流，可能需要官方的 fallback_api 支路')
                 return result
+            except _PlaybackRequestStopped:
+                raise
             except (requests.RequestException,ValueError,DirectError) as exc:
                 last=exc
                 print(f'[drama-direct] 视频取流 id={video_id}, attempt={i+1}/2, '

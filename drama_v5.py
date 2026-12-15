@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 from drama_sign import MASK32, rotl, rotr, ladon, sm3
 from drama_v5_tables import HASH_TABLE, SBOX
+from drama_profiles import PLAYBACK_V5
 
 APP_ID = '8662'
 VERSION_CODE = '74332'
@@ -234,17 +235,13 @@ class AesV5:
 
 
 # 2026-12 上游真实设备 V5 档案（独立于已注册设备池中的旧版本元数据）。
-_CURRENT_V5_VERSION = '74532'
-_CURRENT_V5_NAME = '7.4.5.32'
-_CURRENT_V5_CHANNEL = 'update_64'
-_CURRENT_V5_DEVICE_TYPE = '25053RT47C'
-_CURRENT_V5_OS = '16'
-_CURRENT_V5_BRAND = 'Redmi'
-_CURRENT_V5_UA = (
-    'com.phoenix.read/74532 (Linux; U; Android 16; zh_CN; 25053RT47C; '
-    'Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 '
-    'QuicVersion:21ac1950 2025-11-18)'
-)
+_CURRENT_V5_VERSION = PLAYBACK_V5.version_code
+_CURRENT_V5_NAME = PLAYBACK_V5.version_name
+_CURRENT_V5_CHANNEL = PLAYBACK_V5.channel
+_CURRENT_V5_DEVICE_TYPE = PLAYBACK_V5.device_type
+_CURRENT_V5_OS = PLAYBACK_V5.os_version
+_CURRENT_V5_BRAND = PLAYBACK_V5.device_brand
+_CURRENT_V5_UA = PLAYBACK_V5.user_agent
 _CURRENT_V5_ENV = (
     '{"cmr":16777216,"cmr2":16777216,"un_h":2398682137,"vpn":0,'
     '"sts":27,"kd":0,"fkd":1963693275,"pd":1442983616,'
@@ -395,7 +392,7 @@ def sign_v5(base,compressed_body,device,*,now_ms=None,entropy=None,profile=None,
                     ('version_name',version_name),('update_version_code',version_code),
                     ('manifest_version_code',version_code),('os','android'),('ssmix','a'),
                     ('channel',channel),('device_platform','android'),('device_type',device_type),
-                    ('device_brand',_CURRENT_V5_BRAND),('os_version',os_version),('os_api','36'),
+                    ('device_brand',_CURRENT_V5_BRAND),('os_version',os_version),('os_api',PLAYBACK_V5.os_api),
                     ('ac','wifi'),('language','zh'),('host_abi','arm64-v8a'),
                     ('iid',identity['install_id']),('cdid',identity['cdid']),('device_id',identity['device_id']))
             values += tuple((str(k),str(v)) for k,v in (extra_query or {}).items())

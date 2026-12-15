@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import tempfile
 import json
 import os
 import re
@@ -20,17 +21,21 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from drama_direct import DevicePool, DirectClient, DirectError
+from drama_direct import CatalogAuthorizationStopped, DevicePool, DirectClient, DirectError
+from drama_pool_audit import Capture, check as check_pool_audit
 
 import requests
 
 TIMEOUT = (8, 45)
 VIDEO_TIMEOUT = (15, 90)
+DIRECTORY_CACHE_SECONDS = 300
 CHUNK = 512 * 1024
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
 
@@ -85,8 +90,15 @@ class DirectPoolAdapter:
     def request(self, path: str, params=None, *, attempts=2):
         params = params or {}
         if path == "/api/v1/search":
-            return self.client.search(str(params.get('query', '')), int(params.get('offset', 0)),
-                                      int(params.get('count', 10)), params.get('tab_type', 11))
+            return self.client.search(
+                str(params.get('query', '')),
+                int(params.get('offset', 0)),
+                int(params.get('count', 20)),
+                params.get('tab_type', 'all'),
+                source=str(params.get('source', 'auto')),
+            )
+        if path == "/api/v1/suggest":
+            return self.client.search_suggestions(str(params.get('query', '')))
         m = re.fullmatch(r'/api/v1/series/(\d+)/episodes', path)
         if m:
             return self.client.video_series(m.group(1))
@@ -402,7 +414,10 @@ def parse_search(data: dict) -> list[dict]:
                 heat = search_metric(merged, cell, "heat")
                 entry = {
                     "series_id": sid, "title": title,
-                    "episodes": first(merged, ("episode_cnt", "episode_count", "ep", "serial_count")),
+                    "episodes": first(merged, ("episodes", "episode_cnt", "episode_count", "ep", "serial_count")),
+                    "episode_label": first(merged, ("episode_label",)),
+                    "subtitle": first(merged, ("subtitle",)),
+                    "cover": first(merged, ("cover", "series_cover")),
                     "intro": first(merged, ("series_intro", "intro", "abstract")),
                     "heat": heat, "tab": tab_label,
                 }
@@ -483,6 +498,138 @@ def choose_variant(source: dict, quality: str) -> dict:
     return max(eligible, key=lambda v: v["_quality"]) if eligible else min(known, key=lambda v: v["_quality"])
 
 
+import struct
+
+
+class BoxError(ValueError):
+    pass
+
+
+def boxes(stream, start, end):
+    cursor = start
+    while cursor < end:
+        if end - cursor < 8:
+            raise BoxError(f'Incomplete box header at {cursor}')
+        stream.seek(cursor)
+        size, kind = struct.unpack('>I4s', stream.read(8))
+        header = 8
+        if size == 1:
+            if end - cursor < 16:
+                raise BoxError(f'Incomplete extended size at {cursor}')
+            size = struct.unpack('>Q', stream.read(8))[0]
+            header = 16
+        elif size == 0:
+            size = end - cursor
+        if kind == b'uuid':
+            header += 16
+        if size < header or cursor + size > end:
+            raise BoxError(f'Invalid box size at {cursor}: {kind!r}')
+        yield kind, cursor + header, cursor + size
+        cursor += size
+
+
+def scan_mp4(path):
+    """读 stsd 中真实的轨道条目；pssh 单独报告，不把它当轨道。"""
+    tracks = []
+    pssh_boxes = 0
+    fragment_present = False
+    structural_encryption = []
+    protected_tags = []
+    with Path(path).open('rb') as stream:
+        stream.seek(0, 2)
+        file_size = stream.tell()
+        if file_size < 8:
+            raise BoxError('No complete MP4 box')
+        stream.seek(0)
+        head = stream.read(min(file_size, 1024 * 1024))
+        markers = [name for name in ('encv', 'enca', 'senc', 'pssh', 'tenc')
+                   if name.encode('ascii') in head]
+
+        def visit(start, end, trail=(), track=None):
+            nonlocal pssh_boxes, fragment_present
+            for kind, payload, stop in boxes(stream, start, end):
+                if kind == b'moof' and not trail:
+                    fragment_present = True
+                if kind in (b'senc', b'saiz', b'saio', b'uuid') and trail:
+                    structural_encryption.append(kind.decode('ascii'))
+                if kind in (b'sgpd', b'sbgp') and trail and stop - payload >= 8:
+                    stream.seek(payload + 4)
+                    if stream.read(4) == b'seig':
+                        structural_encryption.append('seig')
+                if kind == b'pssh':
+                    pssh_boxes += 1
+                elif kind == b'moov' and not trail:
+                    visit(payload, stop, (kind,))
+                elif kind == b'trak' and trail == (b'moov',):
+                    item = {'handler': None, 'sample_entries': []}
+                    tracks.append(item)
+                    visit(payload, stop, trail + (kind,), item)
+                elif kind == b'mdia' and trail[-1:] == (b'trak',):
+                    visit(payload, stop, trail + (kind,), track)
+                elif kind == b'hdlr' and trail[-1:] == (b'mdia',) and track is not None:
+                    if stop - payload < 12:
+                        raise BoxError('Incomplete hdlr')
+                    stream.seek(payload + 8)
+                    track['handler'] = stream.read(4).decode('ascii', 'replace')
+                elif kind in (b'minf', b'stbl') and trail[-1:] == ({b'minf': b'mdia', b'stbl': b'minf'}[kind],):
+                    visit(payload, stop, trail + (kind,), track)
+                elif kind == b'stsd' and trail[-1:] == (b'stbl',) and track is not None:
+                    if stop - payload < 8:
+                        raise BoxError('Incomplete stsd')
+                    stream.seek(payload + 4)
+                    count = struct.unpack('>I', stream.read(4))[0]
+                    entries = [tag for tag, _, _ in boxes(stream, payload + 8, stop)]
+                    if len(entries) != count:
+                        raise BoxError(f'stsd declares {count} entries but contains {len(entries)}')
+                    track['sample_entries'].extend(tag.decode('ascii', 'replace') for tag in entries)
+                    protected_tags.extend(tag.decode('ascii') for tag in entries
+                                          if tag in {b'encv', b'enca', b'enct', b'encs'})
+
+        visit(0, file_size)
+    return {'bytes': file_size, 'tracks': tracks, 'encrypted_sample_entry_tags': protected_tags,
+            'structural_pssh_boxes': pssh_boxes, 'raw_markers_first_mib': markers,
+            'fragment_present': fragment_present, 'structural_encryption_boxes': structural_encryption,
+            'track_structure_found': any(track['sample_entries'] for track in tracks)}
+
+
+
+def can_confirm_clear_output(path, ffmpeg_bin):
+    """只在唯一疑点是 pssh 字节时允许无密钥完整解码验证。"""
+    try:
+        report = scan_mp4(path)
+    except (OSError, ValueError, struct.error) as exc:
+        return False, {'result': '结构读取失败', 'error': str(exc)}
+    tracks = report['tracks']
+    unambiguous = (report['raw_markers_first_mib'] == ['pssh']
+                   and not report['encrypted_sample_entry_tags']
+                   and not report['structural_encryption_boxes']
+                   and not report['fragment_present']
+                   and any(t['handler'] == 'vide' for t in tracks)
+                   and all(t['handler'] in ('vide', 'soun') and t['sample_entries'] for t in tracks))
+    if not unambiguous or not ffmpeg_bin:
+        report['result'] = '轨道有加密声明或结构不明确，保持拦截' if not unambiguous else '没有可用的 FFmpeg，保持拦截'
+        return False, report
+    # 单独、无密钥的本地完整解码验证，只输出到 null，不生成新媒体。
+    command = [str(ffmpeg_bin), '-nostdin', '-v', 'error', '-xerror', '-progress', 'pipe:1',
+               '-i', str(path), '-map', '0:v', '-map', '0:a?', '-f', 'null', '-']
+    try:
+        check = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        report['result'] = '本地解码检查失败'
+        report['decode_error'] = type(exc).__name__
+        return False, report
+    frames = [int(line.split('=', 1)[1].strip()) for line in check.stdout.splitlines()
+              if line.startswith('frame=') and line.split('=', 1)[1].strip().isdigit()]
+    clear = check.returncode == 0 and 'progress=end' in check.stdout.splitlines() and max(frames, default=0) > 0
+    report['decode_exit'] = check.returncode
+    report['video_frames'] = max(frames, default=0)
+    if not clear:
+        lines = [line.strip() for line in check.stderr.splitlines() if line.strip()]
+        report['decode_errors'] = [line[:200] for line in lines[:3]]
+    report['result'] = '仅命中 pssh 字节，全部音视频可无密钥解码' if clear else '无密钥解码未通过，保持拦截'
+    return clear, report
+
+
 def looks_cenc(path: Path) -> bool:
     """快速检查 MP4 CENC 常用 box；真实验证由 ffmpeg 解封装执行。"""
     with path.open("rb") as f:
@@ -542,6 +689,72 @@ def ffmpeg_decrypt(src: Path, dst: Path, key: str):
         raise DramaError("FFmpeg 解封装失败：" + done.stderr.strip()[-400:])
 
 
+_MP4_VALIDATION_VERSION = 1
+
+
+def _validation_path(path: Path) -> Path:
+    # Hash the basename so adding the record cannot exceed filename limits.
+    tag = hashlib.sha256(path.name.encode("utf-8")).hexdigest()
+    return path.parent / ".verified_mp4" / (tag + ".json")
+
+
+def _stable_mp4_fingerprint(path: Path) -> dict:
+    """Hash the entire file, not just its name, size, or timestamp."""
+    digest = hashlib.sha256()
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    with path.open("rb") as f:
+        before = os.fstat(f.fileno())
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+        after = os.fstat(f.fileno())
+    if identity(before) != identity(after) or identity(after) != identity(path.stat()):
+        raise OSError("文件在校验期间变化")
+    return {"version": _MP4_VALIDATION_VERSION, "size": after.st_size, "sha256": digest.hexdigest()}
+
+
+def _remember_verified_mp4(path: Path):
+    """Register an already verified final file; only ffprobe-backed checks count."""
+    if not shutil.which("ffprobe"):
+        return
+    stamp = _validation_path(path)
+    tmp = None
+    try:
+        record = _stable_mp4_fingerprint(path)
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=stamp.parent,
+                                         prefix=".verify-", suffix=".tmp", delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(record, f, separators=(",", ":"))
+        os.replace(tmp, stamp)
+    except OSError:
+        # The media validation itself already passed; failure to cache is nonfatal.
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def verify_existing_mp4(path: Path):
+    """Skip restarting ffprobe only for exact bytes that previously passed it."""
+    if shutil.which("ffprobe"):
+        try:
+            stamp = _validation_path(path)
+            with stamp.open("r", encoding="utf-8") as f:
+                record = json.loads(f.read(2048))
+            if (isinstance(record, dict) and record.get("version") == _MP4_VALIDATION_VERSION
+                    and record.get("size") == path.stat().st_size
+                    and record == _stable_mp4_fingerprint(path)):
+                return
+        except (OSError, ValueError):
+            pass
+    verify_mp4(path)
+    _remember_verified_mp4(path)
+
+
 def verify_mp4(path: Path):
     if not path.is_file() or path.stat().st_size < 64:
         raise DramaError("文件为空或异常小")
@@ -561,58 +774,240 @@ def verify_mp4(path: Path):
                 raise DramaError("文件头不是有效 MP4（建议安装 ffprobe 验证）")
 
 
-def transfer(url: str, dest: Path, retries: int = 3) -> int:
+class _VideoTransferStopped(DramaError):
+    pass
+
+
+def _strong_etag(value):
+    tag = str(value or "").strip()
+    return tag if re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', tag) else ""
+
+
+def _resource_fingerprint(url: str):
+    from urllib.parse import urlsplit
+    p = urlsplit(url)
+    return hashlib.sha256(f"{p.scheme.lower()}://{p.netloc.lower()}{p.path}".encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def _video_response(url, headers, session):
+    if session is None:
+        with requests.get(url, headers=headers, stream=True, timeout=VIDEO_TIMEOUT) as r:
+            yield r
+        return
+    # Same worker may use the TCP connection for another episode, never its cookies.
+    session.cookies.clear()
+    try:
+        with session.get(url, headers=headers, stream=True, timeout=VIDEO_TIMEOUT) as r:
+            yield r
+    finally:
+        session.cookies.clear()
+
+
+class _CDNWorkers:
+    def __init__(self):
+        self.local = threading.local()
+        self.sessions = []
+        self.lock = threading.Lock()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        for session in self.sessions:
+            session.close()
+
+    def session(self):
+        session = getattr(self.local, "session", None)
+        if session is None:
+            session = requests.Session()
+            self.local.session = session
+            with self.lock:
+                self.sessions.append(session)
+        return session
+
+
+def transfer(url: str, dest: Path, retries: int = 3, *, stop_event=None, session=None) -> int:
     if not valid_url(url):
         raise DramaError("下载地址不是 HTTP(S) URL")
     dest.parent.mkdir(parents=True, exist_ok=True)
     state_path = Path(str(dest) + ".json")
     fingerprint = hashlib.sha256(url.encode("utf-8")).hexdigest()
-    existing = json.loads(state_path.read_text("utf-8")) if state_path.exists() else {}
-    if existing.get("url_hash") != fingerprint:
-        dest.unlink(missing_ok=True)
+    resource = _resource_fingerprint(url)
+    try:
+        existing = json.loads(state_path.read_text("utf-8"))
+        if not isinstance(existing, dict):
+            existing = {}
+    except (OSError, ValueError):
         existing = {}
+    force_full = False
     last_error = None
     for attempt in range(retries):
+        if stop_event is not None and stop_event.is_set():
+            raise _VideoTransferStopped("本次运行收到 CDN 429，未再发送新的视频请求")
+        same_url = existing.get("url_hash") == fingerprint
+        old_etag = _strong_etag(existing.get("etag"))
+        exact_resource = existing.get("resource_hash") == resource
+        saved_total = existing.get("total")
+        known_total = saved_total if type(saved_total) is int and saved_total > 0 else None
         offset = dest.stat().st_size if dest.exists() else 0
-        headers = {"User-Agent": UA}
+        if force_full or (not same_url and not (exact_resource and old_etag and known_total)):
+            offset = 0
+        if known_total is not None and offset > known_total:
+            offset = 0
+        headers = {"User-Agent": UA, "Accept-Encoding": "identity"}
         if offset:
             headers["Range"] = f"bytes={offset}-"
+            if old_etag:
+                headers["If-Range"] = old_etag
         try:
-            with requests.get(url, headers=headers, stream=True, timeout=VIDEO_TIMEOUT) as response:
+            with _video_response(url, headers, session) as response:
+                if response.status_code == 429:
+                    if stop_event is not None:
+                        stop_event.set()
+                    raise _VideoTransferStopped("下载服务返回 HTTP 429，停止发送新的视频请求")
+                if response.status_code in (401, 403):
+                    raise _VideoTransferStopped(f"下载服务返回 HTTP {response.status_code}，停止重试")
+                response_etag = _strong_etag(response.headers.get("ETag"))
                 if response.status_code == 416 and offset:
-                    expected = existing.get("total")
-                    if isinstance(expected, int) and offset == expected:
+                    current_size = re.fullmatch(r"bytes \*/(\d+)", response.headers.get("Content-Range", ""))
+                    if (current_size and offset == known_total == int(current_size[1])
+                            and (same_url if not old_etag else response_etag == old_etag)):
                         return offset
-                    dest.unlink(missing_ok=True)
+                    force_full = True
+                    last_error = DramaError("续传范围不可用，未修改原分片")
                     continue
                 response.raise_for_status()
                 if response.status_code not in (200, 206):
                     raise DramaError(f"HTTP {response.status_code}")
-                if offset and response.status_code == 206:
-                    content_range = response.headers.get("Content-Range", "")
-                    if not content_range.startswith(f"bytes {offset}-"):
-                        raise DramaError("服务端返回的 Range 起点不匹配，拒绝拼接")
-                elif offset and response.status_code == 200:
-                    offset = 0  # 不支持 Range 的 CDN，从头下载
                 content_type = response.headers.get("Content-Type", "").lower()
                 if "application/json" in content_type or "text/html" in content_type:
-                    raise DramaError("CDN 返回的不是视频文件，可能已过期或鉴权失败")
-                length = response.headers.get("Content-Length")
-                total = offset + int(length) if length and length.isdigit() else None
-                atomic_json(state_path, {"url_hash": fingerprint, "total": total})
+                    raise _VideoTransferStopped("CDN 返回的不是视频文件，原分片未修改")
+                length = response.headers.get("Content-Length", "")
+                length = int(length) if length.isascii() and length.isdecimal() else None
+                if response.status_code == 206:
+                    span = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+                    if not span:
+                        force_full = True
+                        last_error = DramaError("服务端未返回可核对的 Content-Range，拒绝拼接")
+                        continue
+                    start, end, total = (int(x) for x in span.groups())
+                    span_length = end - start + 1
+                    encoding = response.headers.get("Content-Encoding", "").strip().lower()
+                    if (start != offset or end < start or end >= total
+                            or encoding not in ("", "identity")
+                            or (length is not None and length != span_length)
+                            or (offset and known_total is not None and total != known_total)
+                            or (offset and old_etag and response_etag != old_etag)):
+                        force_full = True
+                        last_error = DramaError("范围或文件标识不一致，拒绝拼接")
+                        continue
+                else:
+                    offset = 0  # 200 代表新完整响应，不能追加到旧分片。
+                    total = length
+                if total == 0:
+                    raise DramaError("视频响应长度为 0，原分片未修改")
+                if offset and (not dest.exists() or dest.stat().st_size != offset):
+                    raise _VideoTransferStopped("本地分片在请求期间发生变化，拒绝拼接")
+                new_state = {"url_hash": fingerprint, "resource_hash": resource, "total": total,
+                             "etag": response_etag}
                 with dest.open("ab" if offset else "wb") as f:
+                    # Full-body writes truncate before recording the new identity, never after.
+                    atomic_json(state_path, new_state)
+                    existing = new_state
+                    force_full = False
+                    written = offset
                     for chunk in response.iter_content(CHUNK):
                         if chunk:
+                            if total is not None and written + len(chunk) > total:
+                                force_full = True
+                                # A later run must not treat equal length as proof of completeness.
+                                existing = {"url_hash": "", "total": None}
+                                atomic_json(state_path, existing)
+                                raise DramaError("视频响应超过声明长度，拒绝完成")
                             f.write(chunk)
+                            written += len(chunk)
                 received = dest.stat().st_size
                 if total is not None and received != total:
                     raise DramaError(f"视频长度不完整：{received}/{total}")
                 return received
+        except _VideoTransferStopped:
+            raise
         except (requests.RequestException, OSError, ValueError, DramaError) as e:
             last_error = e
             if attempt + 1 < retries:
                 time.sleep(min(2 ** attempt, 3))
     raise DramaError(f"下载失败：{last_error}")
+
+@dataclass(frozen=True)
+class _PreparedVideo:
+    ep: Episode
+    folder: Path
+    name: str
+    output: Path
+    part: Path
+    resolution: Any
+    transferred: int
+    key_hex: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _ResolvedVideo:
+    ep: Episode
+    folder: Path
+    name: str
+    output: Path
+    part: Path
+    resolution: Any
+    url: str = field(repr=False)
+    key_hex: str = field(repr=False)
+    lookup_seconds: float = 0.0
+
+
+def _download_pipeline(episodes, lookup, transfer_one, finish, workers, post_workers):
+    """A single lookup worker keeps playback serialized; CDN slots transfer only."""
+    source = iter(episodes)
+    links, downloaded = deque(), deque()
+    lookups, transfers, processing = {}, {}, {}
+    exhausted = False
+    # Bound outstanding URLs and disk parts even when post-processing is slower.
+    capacity = 2 * workers + post_workers + 1
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as lookup_executor, \
+         concurrent.futures.ThreadPoolExecutor(max_workers=workers) as transfer_executor, \
+         concurrent.futures.ThreadPoolExecutor(max_workers=post_workers) as post_executor:
+        while True:
+            while downloaded and len(processing) < post_workers:
+                ep, result = downloaded.popleft()
+                processing[post_executor.submit(finish, result)] = ep
+            while links and len(transfers) < workers:
+                ep, result = links.popleft()
+                transfers[transfer_executor.submit(transfer_one, result)] = ep
+            size = sum(map(len, (lookups, transfers, processing, links, downloaded)))
+            if not exhausted and not lookups and len(links) < 1 and size < capacity:
+                try:
+                    ep = next(source)
+                except StopIteration:
+                    exhausted = True
+                else:
+                    lookups[lookup_executor.submit(lookup, ep)] = ep
+            pending = set(lookups) | set(transfers) | set(processing)
+            if not pending:
+                return
+            done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                group = lookups if future in lookups else transfers if future in transfers else processing
+                ep = group.pop(future)
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    yield ep, None, exc
+                    continue
+                if group is lookups and isinstance(result, _ResolvedVideo):
+                    links.append((ep, result))
+                elif group is transfers and isinstance(result, _PreparedVideo):
+                    downloaded.append((ep, result))
+                else:
+                    yield ep, result, None
 
 
 class Downloader:
@@ -623,6 +1018,7 @@ class Downloader:
         self.quality = quality
         self.raw = raw
         self.log_lock = threading.Lock()
+        self._cdn_rate_limited = threading.Event()
 
     def log(self, message):
         with self.log_lock:
@@ -638,7 +1034,54 @@ class Downloader:
         info.setdefault("title", series_id)
         info["episodes"] = [asdict(ep) for ep in episodes]
         info["episode_count_directory"] = len(episodes)
+        info["_directory_checked_at"] = time.time()
         return info, episodes
+
+    def cached_details(self, series_id: str, spec: str):
+        """只复用新鲜且覆盖所选集数的目录；全剧与无上限范围始终刷新。"""
+        if not all(re.fullmatch(r"[0-9]+(?:\s*-\s*[0-9]+)?", part.strip())
+                   for part in spec.split(",")):
+            return None
+        matches = []
+        try:
+            paths = list(self.out.glob("*/series.json"))
+        except OSError:
+            return None
+        now = time.time()
+        for path in paths:
+            try:
+                if path.parent.is_symlink() or path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024:
+                    continue
+                with path.open(encoding="utf-8") as handle:
+                    info = json.load(handle)
+                if not isinstance(info, dict) or info.get("series_id") != series_id:
+                    continue
+                checked = info.get("_directory_checked_at")
+                if type(checked) not in (int, float) or not 0 <= now - checked < DIRECTORY_CACHE_SECONDS:
+                    continue
+                if not isinstance(info.get("title"), str) or self.out / safe_name(info["title"]) != path.parent:
+                    continue
+                rows = info.get("episodes")
+                if (not isinstance(rows, list) or not rows or
+                        info.get("episode_count_directory") != len(rows)):
+                    continue
+                episodes = [Episode(**row) for row in rows]
+                if any(type(ep.number) is not int or ep.number < 1 or
+                       not isinstance(ep.id, str) or not re.fullmatch(r"[0-9]+", ep.id) or
+                       not isinstance(ep.title, str) or type(ep.disabled) is not bool or
+                       type(ep.trailer) is not bool or type(ep.duration) is not int for ep in episodes):
+                    continue
+                by_number = {ep.number for ep in episodes}
+                if len(by_number) != len(episodes) or len({ep.id for ep in episodes}) != len(episodes):
+                    continue
+                if not set(parse_range(spec, max(by_number))).issubset(by_number):
+                    continue
+            except (OSError, ValueError, OverflowError, RecursionError, TypeError, DramaError):
+                continue
+            matches.append((info, episodes))
+            if len(matches) > 1:
+                return None
+        return matches[0] if matches else None
 
     def backup_mismatched_legacy_files(self, folder: Path, numbers: set[int]):
         """Preserve previous index/title-mismatched MP4s without treating as valid episodes."""
@@ -710,14 +1153,26 @@ class Downloader:
         return folder
 
     def one(self, ep: Episode, folder: Path):
+        # Preserve the synchronous entry point for existing callers.
+        prepared = self.prepare_episode(ep, folder)
+        return self.finish_episode(prepared) if isinstance(prepared, _PreparedVideo) else prepared
+
+    def prepare_episode(self, ep: Episode, folder: Path):
+        resolved = self.resolve_episode(ep, folder)
+        return self.transfer_episode(resolved) if isinstance(resolved, _ResolvedVideo) else resolved
+
+    def resolve_episode(self, ep: Episode, folder: Path):
+        started = time.perf_counter()
         name = episode_file_stem(ep.number, self.quality)
         output = folder / (name + ".mp4")
         if output.exists():
             try:
-                verify_mp4(output)
+                verify_existing_mp4(output)
                 return f"[{ep.number}] 已存在：{output.name}"
             except DramaError:
                 output.rename(output.with_suffix(".invalid"))
+        if self._cdn_rate_limited.is_set():
+            raise _VideoTransferStopped("本次运行收到 CDN 429，未发起新的取流或视频请求")
         source = self.pool.request(f"/api/v1/videos/{ep.id}", {"mode": "stream"})
         video = source.get("data", source)
         if not isinstance(video, dict):
@@ -728,13 +1183,33 @@ class Downloader:
         resolution = variant.get("quality_height") or variant.get("name") or "单流"
         # 始终先保存 .part，完整校验后再原子提交到最终路径。
         part = folder / (name + ".mp4.part")
-        # 如果上次已经完成传输、只在 FFmpeg 解密阶段报错，即使 CDN 链接
-        # 换了临时签名也先复用整份 .part；绝不拿旧文件和新 Range 拼接。
-        if completed_video_cache(part):
-            transferred = part.stat().st_size
-            self.log(f"[{ep.number}] 复用已下载的完整 .part，直接进行后处理")
+        return _ResolvedVideo(ep, folder, name, output, part, resolution, stream_url,
+                              key_hex, time.perf_counter() - started)
+
+    def transfer_episode(self, item: _ResolvedVideo, *, session=None):
+        started = time.perf_counter()
+        if self._cdn_rate_limited.is_set():
+            raise _VideoTransferStopped("本次运行收到 CDN 429，未发起新的视频请求")
+        # A completely downloaded part can be reused, never append from a mismatched resource.
+        if completed_video_cache(item.part):
+            transferred = item.part.stat().st_size
+            self.log(f"[{item.ep.number}] 取流 {item.lookup_seconds:.2f}s｜复用完整 .part")
         else:
-            transferred = transfer(stream_url, part)
+            transferred = transfer(item.url, item.part, stop_event=self._cdn_rate_limited, session=session)
+            elapsed = time.perf_counter() - started
+            self.log(f"[{item.ep.number}] 取流 {item.lookup_seconds:.2f}s｜CDN阶段 {elapsed:.2f}s")
+        return _PreparedVideo(item.ep, item.folder, item.name, item.output, item.part,
+                              item.resolution, transferred, item.key_hex)
+
+    def finish_episode(self, prepared: _PreparedVideo):
+        started = time.perf_counter()
+        result = self._finish_episode(prepared)
+        return f"{result}｜后处理 {time.perf_counter() - started:.2f}s"
+
+    def _finish_episode(self, prepared: _PreparedVideo):
+        ep, folder, name = prepared.ep, prepared.folder, prepared.name
+        output, part = prepared.output, prepared.part
+        resolution, transferred, key_hex = prepared.resolution, prepared.transferred, prepared.key_hex
         encrypted = looks_cenc(part)
         if self.raw:
             suffix = ".cenc.mp4" if encrypted else ".mp4"
@@ -746,10 +1221,20 @@ class Downloader:
             return f"[{ep.number}] 原始视频已保存：{saved.name} ({transferred / 1048576:.1f}MiB / {resolution})"
         if encrypted:
             decrypted = folder / (name + ".decrypted.tmp.mp4")
-            ffmpeg_decrypt(part, decrypted, key_hex)
+            try:
+                ffmpeg_decrypt(part, decrypted, key_hex)
+            except (DramaError, OSError, subprocess.TimeoutExpired) as exc:
+                self.log(f"[{ep.number}] 后处理未生成可校验输出：{type(exc).__name__}；"
+                         f"原始分片大小={part.stat().st_size} 字节")
+                raise
             if looks_cenc(decrypted):
-                decrypted.unlink(missing_ok=True)
-                raise DramaError("解密后仍包含加密轨道，已保留原始分片")
+                ffmpeg_bin = find_ffmpeg()
+                clear, diagnostic = can_confirm_clear_output(decrypted, ffmpeg_bin)
+                self.log(f"[{ep.number}] 输出轨道校验："
+                         + json.dumps(diagnostic, ensure_ascii=False))
+                if not clear:
+                    decrypted.unlink(missing_ok=True)
+                    raise DramaError("无法确认后处理输出为可解码明文，已保留原始分片；见轨道校验日志")
             verify_mp4(decrypted)
             os.replace(decrypted, output)
             part.unlink(missing_ok=True)
@@ -757,10 +1242,20 @@ class Downloader:
             verify_mp4(part)
             os.replace(part, output)
         Path(str(part) + ".json").unlink(missing_ok=True)
+        _remember_verified_mp4(output)
         return f"[{ep.number}] 完成：{output.name} ({transferred / 1048576:.1f}MiB / {resolution})"
 
     def download(self, series_id: str, spec: str):
-        info, episodes = self.details(series_id)
+        cached = self.cached_details(series_id, spec)
+        if cached is None:
+            try:
+                info, episodes = self.details(series_id)
+            except CatalogAuthorizationStopped as exc:
+                self.log(f"提示：目录未取得（{exc}），没有可用目录缓存；已保留设备池和已下载文件。")
+                return 1
+        else:
+            info, episodes = cached
+            self.log("复用最近 5 分钟内校验过的剧集目录，本次不请求目录")
         folder = self.out / safe_name(info.get("title", ""))
         by_number = {ep.number: ep for ep in episodes}
         total = max(len(episodes), max(by_number))
@@ -775,20 +1270,25 @@ class Downloader:
         selected = [by_number[number] for number in numbers]
         self.backup_mismatched_legacy_files(folder, set(numbers))
         self.migrate_legacy_filenames(folder, selected)
-        self.save_metadata(info)
+        if cached is None:
+            self.save_metadata(info)
         self.log(f"剧名：{info.get('title')} | 全 {len(episodes)} 集 | 下载 {len(selected)} 集 | 线程 {self.workers} | 清晰度 {self.quality}")
         self.log(f"保存目录：{folder}")
         failed = []
         finished = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as executor:
-            futures = {executor.submit(self.one, ep, folder): ep for ep in selected}
-            for future in concurrent.futures.as_completed(futures):
-                ep = futures[future]
-                try:
-                    self.log(future.result())
-                except Exception as e:
-                    self.log(f"[{ep.number}] 失败：{e}")
-                    failed.append({"number": ep.number, "id": ep.id, "error": str(e)})
+        post_workers = min(self.workers, max(2, min(4, (os.cpu_count() or 4) // 2)))
+        self._cdn_rate_limited.clear()
+        self.log(f"取流 1 线程｜CDN 传输 {self.workers} 线程｜后处理 {post_workers} 线程")
+        with _CDNWorkers() as cdn:
+            for ep, message, error in _download_pipeline(
+                    selected, lambda item: self.resolve_episode(item, folder),
+                    lambda item: self.transfer_episode(item, session=cdn.session()),
+                    self.finish_episode, self.workers, post_workers):
+                if error is None:
+                    self.log(message)
+                else:
+                    self.log(f"[{ep.number}] 失败：{error}")
+                    failed.append({"number": ep.number, "id": ep.id, "error": str(error)})
                 finished += 1
                 self.log(f"[进度] {finished}/{len(selected)} ({finished / max(1,len(selected)):.0%}) · 失败 {len(failed)}")
         if failed:
@@ -806,15 +1306,23 @@ def main(argv=None) -> int:
     parser.add_argument("--out", default="downloads", help="视频保存目录")
     parser.add_argument("--devices", type=int, default=5, help="首次注册红果播放设备数量，默认5（1–20；已有注册缓存优先复用）")
     parser.add_argument("--mock-origin", help=argparse.SUPPRESS)
+    parser.add_argument("--record-pool-audit", action="store_true", help="下载时记录实际选中的取流档案指纹，不记录原始值")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("selftest", help="离线运行协议签名/加密固定向量测试")
     sub.add_parser("devices", help="查看当前已注册设备池")
+    audit = sub.add_parser("pool-audit", help="离线比较重启后将选中的取流档案")
+    audit.add_argument("--snapshot", help="可选：使用另一个目录的基准快照")
     reg = sub.add_parser("register", help="注册指定数量的真实设备并缓存（默认红果播放设备）")
     reg.add_argument("--app", choices=("8662","1967"), default="8662", help="设备应用类型：8662红果播放（默认）；1967原有番茄设备")
-    search = sub.add_parser("search", help="按名称搜索短剧")
+    search = sub.add_parser("search", help="按名称搜索短剧/漫剧（移植自 hongguoTV）")
     search.add_argument("keyword")
     search.add_argument("--pages", type=int, default=1)
-    search.add_argument("--tab", default="all", help="搜索标签：all（综合+短剧）、1（综合）、11（短剧）或上游其他类型")
+    search.add_argument("--tab", default="all", choices=("all", "1", "11", "19", "short", "comic"),
+                        help="搜索类型：all（全部）、11/short（短剧）、19/comic（漫剧）")
+    search.add_argument("--source", default="auto", choices=("auto", "app", "web"),
+                        help="搜索渠道：auto（自动路由与444切换）、app（App签名搜索）、web（官网搜索）")
+    suggest = sub.add_parser("suggest", help="获取搜索联想词")
+    suggest.add_argument("keyword")
     info = sub.add_parser("info", help="获取详细信息、演员、剧集目录，保存JSON")
     info.add_argument("series_id")
     dl = sub.add_parser("download", help="指定集数范围和画质，多线程下载MP4")
@@ -825,6 +1333,10 @@ def main(argv=None) -> int:
     dl.add_argument("--raw", action="store_true", help="保存未经处理的原始缓存（可能为CENC加密）")
     dl.add_argument("--include-disabled", action="store_true", help=argparse.SUPPRESS)  # 旧参数兼容；不再预过滤剧集
     args = parser.parse_args(argv)
+    if args.record_pool_audit and args.command != "download":
+        parser.error("--record-pool-audit 只用于 download")
+    if args.command == "pool-audit":
+        return check_pool_audit(args.pool, DevicePool, args.snapshot)
     if getattr(args, "workers", 4) < 1:
         parser.error("--workers 必须大于 0")
     if getattr(args, "pages", 1) < 1:
@@ -834,7 +1346,11 @@ def main(argv=None) -> int:
     if args.command == "download" and args.quality != "best":
         if not args.quality.isascii() or not args.quality.isdecimal() or int(args.quality) <= 0:
             parser.error("--quality 必须为 best 或正整数（目标短边像素数）")
-    devices = DevicePool(args.pool, desired=args.devices, mock_origin=args.mock_origin)
+    # 仅官网搜索与联想词不需要设备池；App 搜索会按需读取或注册 8662 设备。
+    need_pool = not (args.command == "suggest" or (args.command == "search" and getattr(args, "source", "auto") == "web"))
+    observer = Capture(args.pool) if args.record_pool_audit else None
+    devices = (DevicePool(args.pool, desired=args.devices, mock_origin=args.mock_origin,
+                          playback_observer=observer) if need_pool else None)
     if args.command == "selftest":
         from drama_sign import sm3, simon_enc, ladon, _sm3_python
         from drama_direct import tt_encrypt, derive_spade_key
@@ -851,7 +1367,38 @@ def main(argv=None) -> int:
         # V5 此处校验请求结构与本地算法运算，不代表线上鉴权已通过。
         url,headers=sign_v5('https://example.invalid/player',gzip.compress(b'test'),{'device_id':'123','install_id':'456','cdid':'abc'},now_ms=1725000000000)
         assert 'x-medusa' in headers and 'x-helios' in headers and '_rticket=' in url
-        print('通过：SM3、纯Python SM3、Simon、Ladon、TT注册加密、Spade内容密钥（仓库金标准向量）；V5结构自测。')
+        from drama_search import (
+            AppSearchSigner,
+            parse_app_search_payload,
+            parse_suggestions_payload,
+            parse_website_search_payload,
+        )
+        s_signer = AppSearchSigner(process_nonce="A" * 25, process_started=1725000000000)
+        s_url, s_hdrs = s_signer.sign(
+            "https://example.invalid/reading/bookapi/search/tab/v",
+            {"query": "测试", "count": "20", "offset": "0", "tab_type": "11",
+             "device_id": "123", "iid": "456", "version_name": "7.2.2.32"},
+            now_ms=1725000000000,
+        )
+        assert all(k in s_hdrs for k in ("x-gorgon", "x-helios", "x-medusa", "x-ladon", "x-argus", "x-khronos"))
+        assert "_rticket=" in s_url and "ts=" in s_url
+        parsed_app = parse_app_search_payload(
+            {"code": 0, "search_tabs": [{"tab_type": 11, "has_more": True, "search_id": "s1", "passback": "p1", "data": [
+                {"lynx_data": json.dumps({"cell_data": [{"video_data": [{"series_id": "1001", "series_name": "<em>测试</em>剧", "episode_cnt": 50}]}]})}
+            ]}]},
+            11, "测试",
+        )
+        assert len(parsed_app.items) == 1 and parsed_app.items[0].title == "测试剧" and parsed_app.has_more
+        parsed_web = parse_website_search_payload(
+            {"pageNum": 1, "hasMore": False, "searchList": [
+                {"video_data": {"series_id": "1002", "series_name": "测试漫剧", "genre": "205", "episode_cnt": 20}},
+                {"video_data": {"series_id": "1003", "series_name": "测试短剧", "genre": "203", "episode_cnt": 60}},
+            ]},
+            "测试", 1, "short",
+        )
+        assert [x.id for x in parsed_web.items] == ["1003"]
+        assert parse_suggestions_payload({"suggest_list": [{"name": "测试1"}, {"display_words": ["测试2"]}]}) == ["测试1", "测试2"]
+        print('通过：SM3、纯Python SM3、Simon、Ladon、TT注册加密、Spade内容密钥（仓库金标准向量）；V5结构及hongguoTV搜索自测。')
         return 0
     if args.command == "devices":
         print(json.dumps(devices.status(), ensure_ascii=False, indent=2))
@@ -869,27 +1416,40 @@ def main(argv=None) -> int:
     # continues to use it without additional registrations.
     pool = DirectPoolAdapter(devices, mock_origin=args.mock_origin)
     app = Downloader(pool, Path(args.out), getattr(args, "workers", 4), getattr(args, "quality", "best"), getattr(args, "raw", False))
+    if args.command == "suggest":
+        suggestions = pool.request("/api/v1/suggest", {"query": args.keyword})
+        if not suggestions:
+            print("无联想词")
+            return 0
+        for i, word in enumerate(suggestions, 1):
+            print(f"{i:02d}. {word}")
+        return 0
     if args.command == "search":
         results = {}
-        tabs = ("1", "11") if args.tab == "all" else (args.tab,)
         errors = []
-        for tab in tabs:
-            for page in range(args.pages):
-                try:
-                    data = pool.request("/api/v1/search", {
-                        "query": args.keyword, "offset": page * 10, "count": 10, "tab_type": tab,
-                    })
-                except (DramaError, DirectError, requests.RequestException) as exc:
-                    errors.append(f"tab={tab},page={page + 1}: {exc}")
-                    break
-                for item in parse_search(data):
-                    old = results.get(item["series_id"])
-                    if old is None:
-                        results[item["series_id"]] = item
-                    else:
-                        for field in ("title", "episodes", "intro", "heat"):
-                            if not old.get(field) and item.get(field):
-                                old[field] = item[field]
+        for page in range(args.pages):
+            try:
+                data = pool.request("/api/v1/search", {
+                    "query": args.keyword,
+                    "offset": page * 20,
+                    "count": 20,
+                    "tab_type": args.tab,
+                    "source": args.source,
+                })
+            except (DramaError, DirectError, requests.RequestException) as exc:
+                errors.append(f"page={page + 1}: {exc}")
+                break
+            inner = data.get("data", {}) if isinstance(data, dict) else {}
+            for item in parse_search(data):
+                old = results.get(item["series_id"])
+                if old is None:
+                    results[item["series_id"]] = item
+                else:
+                    for field in ("title", "episodes", "episode_label", "subtitle", "cover", "intro", "heat"):
+                        if not old.get(field) and item.get(field):
+                            old[field] = item[field]
+            if not inner.get("has_more", False):
+                break
         if not results:
             if errors:
                 raise DramaError("搜索失败：" + "; ".join(errors))
@@ -899,16 +1459,21 @@ def main(argv=None) -> int:
             for error in errors:
                 print(f"[搜索提醒] {error}")
         ids_missing_heat = [sid for sid, row in results.items() if not row.get("heat")]
-        if ids_missing_heat:
+        if ids_missing_heat and devices is not None:
             for sid, heat in pool.search_heats(ids_missing_heat).items():
                 if sid in results and heat:
                     results[sid]["heat"] = heat
         for i, item in enumerate(results.values(), 1):
-            print(f"{i:02d}. {item['title']}  ID={item['series_id']}"
-                  f"  集数={item['episodes'] or '?'}  {search_display_heat(item)}")
+            ep_text = item.get("episode_label") or (f"集数={item['episodes']}" if item.get("episodes") else "集数=?")
+            extra = f"  [{item['tab']}]" if item.get("tab") else ""
+            print(f"{i:02d}. {item['title']}  ID={item['series_id']}  {ep_text}  {search_display_heat(item)}{extra}")
         return 0
     if args.command == "info":
-        details, episodes = app.details(args.series_id)
+        try:
+            details, episodes = app.details(args.series_id)
+        except CatalogAuthorizationStopped as exc:
+            print(f"提示：目录未取得（{exc}），已保留设备池。")
+            return 1
         loc = app.save_metadata(details)
         print(f"剧名：{details['title']}\nID：{details['series_id']}\n集数：{len(episodes)}\n简介：{details.get('intro', '')}")
         if details.get("cast"):

@@ -3,6 +3,9 @@
 """GPL-3.0 — 依据 ch6vip/novel-sound 的 rust/src/sign 移植。
 上游： https://github.com/ch6vip/novel-sound （2026-11-17）
 采用 Python 标准库和 cryptography，所有请求签名在本进程生成。
+
+v2 变更：argus / sign_headers 增加 version_str 和 call_type 参数，
+支持老链路（搜索/分集）与新链路（播放取流）两种签名模式。
 """
 import base64
 import hashlib
@@ -14,6 +17,14 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 MASK64 = (1 << 64) - 1
 MASK32 = (1 << 32) - 1
+
+# 老链路（搜索/分集）默认值
+OLD_LINK_VERSION = 'v04.10.03-ml-android'
+OLD_LINK_CALLTYPE = 369   # zigzag 编码后对应 protobuf 字段 21
+
+# 新链路（播放取流）默认值
+NEW_LINK_VERSION = 'v04.04.05-ov-android'
+NEW_LINK_CALLTYPE = 738
 
 
 def rotl(x, n, bits=64):
@@ -131,8 +142,17 @@ ARGUS_AES_KEY=bytes.fromhex('d31e3718288a1027baab59f146a09a9c')
 ARGUS_AES_IV=bytes.fromhex('ea180a0336ed352fcd24e4d50018ae54')
 
 
-def argus(query, body=b'', ts=None, random_i32=None, install_id=''):
-    """新版 551 Argus，含 SM3/SIMON/AES。"""
+def argus(query, body=b'', ts=None, random_i32=None, install_id='',
+          *, version_str=NEW_LINK_VERSION, call_type=NEW_LINK_CALLTYPE):
+    """新版 551 Argus，含 SM3/SIMON/AES。
+
+    version_str: protobuf 字段 8 的版本串。
+      - 新链路默认 'v04.04.05-ov-android'
+      - 老链路（搜索/分集）用 'v04.10.03-ml-android'
+    call_type: protobuf 字段 21 的 callType（注意：protobuf 中已经过 zigzag）。
+      - 新链路默认 738
+      - 老链路（搜索/分集）用 369
+    """
     ts = int(time.time()) if ts is None else ts
     rand = secrets.randbits(32) if random_i32 is None else random_i32
     q = parse_qs(query, keep_blank_values=True)
@@ -146,11 +166,11 @@ def argus(query, body=b'', ts=None, random_i32=None, install_id=''):
     b = Proto()
     b.put_int(1, 1077940818).put_int(2, 2).put_int(3,rand).put_str(4,str(aid))
     b.put_str(5,device_id).put_str(6,str(license_id)).put_str(7,version)
-    b.put_str(8,'v04.04.05-ov-android').put_int(9,134744640)
+    b.put_str(8, version_str).put_int(9,134744640)
     b.put_raw(10,bytes(8)).put_int(11,0).put_int(12,ts << 1)
     b.put_raw(13,body_hash).put_raw(14,query_hash)
     sub = Proto().put_int(1,1).put_int(2,1).put_int(3,1).put_int(7,0xC792ECCC)
-    b.put_raw(15,sub.bytes()).put_str(16,install_id).put_str(20,'none').put_int(21,738)
+    b.put_raw(15,sub.bytes()).put_str(16,install_id).put_str(20,'none').put_int(21,call_type)
     sub=Proto().put_str(1,'NX551J').put_int(2,8196).put_int(4,0x80E0D800)
     b.put_raw(23,sub.bytes()).put_int(25,2)
     plain=pad16(b.bytes())
@@ -191,14 +211,22 @@ def ladon(khronos, license_id=1611921764, aid=1967, random4=None):
     return base64.b64encode(random4+output).decode()
 
 
-def sign_headers(query, body=None, *, gorgon=None, install_id='', ts=None, nonce=None):
+def sign_headers(query, body=None, *, gorgon=None, install_id='', ts=None, nonce=None,
+                 version_str=NEW_LINK_VERSION, call_type=NEW_LINK_CALLTYPE):
+    """生成请求签名头。
+
+    version_str / call_type: 透传给 argus，用于切换老链路/新链路。
+      老链路（搜索/分集）: OLD_LINK_VERSION / OLD_LINK_CALLTYPE
+      新链路（播放取流）: NEW_LINK_VERSION / NEW_LINK_CALLTYPE（默认）
+    """
     ts = int(time.time()) if ts is None else int(ts)
     aid=int(parse_qs(query).get('aid',['1967'])[0])
     data=body or b''
     headers={
       'x-ss-req-ticket': str(ts*1000), 'x-khronos':str(ts),
       'x-ladon':ladon(ts,aid=aid,random4=nonce),
-      'x-argus':argus(query,data,ts=ts,install_id=install_id),
+      'x-argus':argus(query,data,ts=ts,install_id=install_id,
+                       version_str=version_str, call_type=call_type),
     }
     if data: headers['x-ss-stub']=hashlib.md5(data).hexdigest()
     if gorgon:
